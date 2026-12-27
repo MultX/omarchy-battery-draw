@@ -1,0 +1,121 @@
+namespace journal
+
+pub extern service Linux {
+    fn clock(id: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+pub fn read_boot() -> Option<str> needs { std.sys.Fs } {
+    let boot = (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim()
+    if boot.len() != 36 { return .None }
+    for i in 0..36 {
+        let b = boot.byte(i)
+        if b != 45 && !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return .None }
+    }
+    .Some(move boot)
+}
+
+pub fn valid_profile(name: str) -> bool {
+    name == "balanced" || name == "performance" || name == "power-saver"
+}
+
+priv fn profile_from(interface: str, path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/busctl")
+    cmd.args = ["--json=short", "--timeout=500ms", "get-property", interface.clone(),
+                path.clone(), interface.clone(), "ActiveProfile"]
+    cmd.timeout_ns = 800000000
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let result = std.sys.Process.run(cmd) ?? { return .None }
+    if result.stdout.len() > 2048 { return .None }
+    let obj = std.json.Value.parse(result.stdout) ?? { return .None }
+    let .Some(data) = obj.get_view("data") else { return .None }
+    let .Some(profile) = data.as_str() else { return .None }
+    if !valid_profile(profile) { return .None }
+    .Some(move profile)
+}
+
+priv fn power_profile() -> Option<str> needs { std.sys.Process } {
+    let first = profile_from("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles")
+    if first.is_some() { return first }
+    profile_from("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles")
+}
+
+priv fn screen_state(text: str) -> Option<i64> {
+    let monitors = std.json.decode<Vec<std.json.Value>>(text) ?? { return .None }
+    if monitors.is_empty() { return .None }
+    let lit = false
+    let unknown = false
+    for monitor in monitors {
+        if !monitor.is_object() { return .None }
+        if monitor.get_view("disabled") is .Some(disabled) {
+            if disabled.as_bool() == .Some(true) { continue }
+        }
+        let .Some(status) = monitor.get_view("dpmsStatus") else {
+            unknown = true
+            continue
+        }
+        match status.as_bool() {
+            .Some(on) => { if on { lit = true } }
+            .None => { unknown = true }
+        }
+    }
+    if lit { return .Some(1) }
+    if unknown { return .None }
+    .Some(0)
+}
+
+priv fn screen() -> Option<i64> needs { std.os.Libc, std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { return .None }
+    let .Some(sig) = std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    if sig.len() > 104 { return .None }
+    for i in 0..sig.len() {
+        let b = sig.byte(i)
+        if b != 45 && b != 95 && !(b >= 48 && b <= 57) &&
+           !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) { return .None }
+    }
+    let fd = std.os.unix_connect_nonblocking("$dir/hypr/$sig/.socket.sock") ?? { return .None }
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, "j/monitors all") ?? { return .None }
+    let response = std.bytes.Bytes.new()
+    let buf = Vec.filled<u8>(8192, 0)
+    while response.len() <= 131072 {
+        let poll = std.os.poll_batch_fd(fd.borrow(), 1)
+        let ready = std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 500) ?? 0
+        if ready != 1 { return .None }
+        let n = fd.read(mut buf) ?? { return .None }
+        if n == 0 { return screen_state(response.to_str() ?? "") }
+        response.push_bytes(buf[0..n])
+    }
+    .None
+}
+
+priv fn seconds(id: i32) -> Option<f64> needs { Linux } {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    if Linux.clock(id, mut ts) != 0 { return .None }
+    .Some(ts.sec.to_f64() + ts.nsec.to_f64() / 1000000000.0)
+}
+
+priv struct Activity {
+    boot: str
+    screen: Option<i64>
+    awake: f64
+    uptime: f64
+}
+
+priv fn activity() -> Option<Activity> needs { Linux, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let .Some(boot) = read_boot() else { return .None }
+    let status = screen()
+    // CLOCK_MONOTONIC excludes suspend; CLOCK_BOOTTIME includes it.
+    let .Some(awake) = seconds(1) else { return .None }
+    let .Some(uptime) = seconds(7) else { return .None }
+    .Some(Activity { boot: move boot, screen: status, awake: awake, uptime: uptime })
+}
+
+test "unknown monitor state is distinct from an unlit display" {
+    assert screen_state("[]").is_none()
+    assert screen_state("[{}]").is_none()
+    assert screen_state(r#"[{"dpmsStatus":false}]"#) == .Some(0)
+    assert screen_state(r#"[{},{"dpmsStatus":true}]"#) == .Some(1)
+    assert screen_state(r#"[{"dpmsStatus":true,"disabled":true}]"#) == .Some(0)
+}

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "mtx.battery-usage",
+  "name": "Battery Draw",
+  "version": "1.11.0",
+  "author": "MultX",
+  "description": "Omarchy Power with live watts and a local battery journal",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "JournalService.qml", "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Battery Draw",
+    "description": "Omarchy Power with battery history, live watts, screen time and app activity",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "omarchy": { "clonedFrom": "omarchy.power" }
+}

@@ -1,0 +1,172 @@
+namespace journal
+
+@derive(Copy)
+pub struct Db { priv handle: u64 }
+@derive(Copy)
+pub struct DbError {}
+pub enum Cell {
+    Null
+    Int { value: i64 }
+    Real { value: f64 }
+    Text { value: str }
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Handle { value: u64 = 0 }
+
+pub extern service Sql {
+    fn open(@ptr name: [u8], mut db: Handle, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn prepare(db: u64, @ptr sql: [u8], size: i32, mut stmt: Handle, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn count(stmt: u64) -> i32 = "sqlite3_column_count"
+    fn params(stmt: u64) -> i32 = "sqlite3_bind_parameter_count"
+    fn kind(stmt: u64, col: i32) -> i32 = "sqlite3_column_type"
+    fn integer(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64"
+    fn real(stmt: u64, col: i32) -> f64 = "sqlite3_column_double"
+    fn text(stmt: u64, col: i32) -> Option<std.ffi.CStr> = "sqlite3_column_text"
+    fn bind_null(stmt: u64, pos: i32) -> i32 = "sqlite3_bind_null"
+    fn bind_int(stmt: u64, pos: i32, n: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_real(stmt: u64, pos: i32, n: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_text(stmt: u64, pos: i32, @ptr s: [u8], len: i32, destructor: i64) -> i32 = "sqlite3_bind_text"
+}
+
+pub fn open_db(path: str, writable: bool) -> Db needs { Sql } fails { DbError } {
+    let db = Handle {}
+    let flags: i32 = if writable { 6 } else { 1 }
+    let status = Sql.open(zstr(path)?, mut db, flags, 0)
+    if status != 0 || Sql.timeout(db.value, 2000) != 0 {
+        let _ = Sql.close(db.value)
+        fail DbError {}
+    }
+    Db { handle: db.value }
+}
+pub fn close_db(db: Db) needs { Sql } {
+    let _ = Sql.close(db.handle)
+}
+
+pub fn Cell.int(c: Cell) -> i64 fails { DbError } {
+    if c is .Int(v) { return v }
+    fail DbError {}
+}
+
+pub fn Cell.real(c: Cell) -> f64 fails { DbError } {
+    if c is .Real(v) { return v }
+    c.int()?.to_f64()
+}
+
+pub fn Cell.text(c: Cell) -> str fails { DbError } {
+    if c is .Text(v) { return v.clone() }
+    fail DbError {}
+}
+
+pub fn Cell.opt_real(c: Cell) -> Option<f64> fails { DbError } {
+    if c is .Null { return .None }
+    .Some(c.real()?)
+}
+pub fn Cell.opt_text(c: Cell) -> Option<str> fails { DbError } {
+    if c is .Null { return .None }
+    .Some(c.text()?)
+}
+pub fn Cell.opt_int(c: Cell) -> Option<i64> fails { DbError } {
+    if c is .Null { return .None }
+    .Some(c.int()?)
+}
+
+priv fn prepare(db: Db, sql: str) -> u64 needs { Sql } fails { DbError } {
+    let out = Handle {}
+    if Sql.prepare(db.handle, zstr(sql)?, -1, mut out, 0) != 0 || out.value == 0 { fail DbError {} }
+    out.value
+}
+
+priv fn bind(stmt: u64, params: [Cell]) needs { Sql } fails { DbError } {
+    if Sql.params(stmt).to_u64() != params.len() { fail DbError {} }
+    let pos: i32 = 1
+    for p in params {
+        let code = match p {
+            .Int(v) => Sql.bind_int(stmt, pos, v)
+            .Real(v) => Sql.bind_real(stmt, pos, v)
+            .Text(v) => Sql.bind_text(stmt, pos, zstr(v)?, -1, -1)
+            .Null => Sql.bind_null(stmt, pos)
+        }
+        if code != 0 { fail DbError {} }
+        pos += 1
+    }
+}
+
+priv fn finish(stmt: u64) needs { Sql } { let _ = Sql.finalize(stmt) }
+
+pub fn execute(db: Db, sql: str, params: [Cell]) needs { Sql } fails { DbError } {
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    bind(stmt, params)?
+    if Sql.step(stmt) != 101 { fail DbError {} }
+}
+
+pub fn many(db: Db, sql: str, batches: [Vec<Cell>]) needs { Sql } fails { DbError } {
+    if batches.len() == 0 { return }
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    for params in batches {
+        bind(stmt, params)?
+        if Sql.step(stmt) != 101 || Sql.reset(stmt) != 0 { fail DbError {} }
+    }
+}
+
+pub fn query(db: Db, sql: str, params: [Cell]) -> Vec<Vec<Cell>> needs { Sql } fails { DbError } {
+    let stmt = prepare(db, sql)?
+    defer finish(stmt)
+    bind(stmt, params)?
+    let rows: Vec<Vec<Cell>> = []
+    let n = Sql.count(stmt).to_u64()
+    while true {
+        let status = Sql.step(stmt)
+        if status == 101 { break }
+        if status != 100 { fail DbError {} }
+        let row = Vec.with_capacity<Cell>(n)
+        for i in 0..n {
+            let k = i.to_i32()
+            match Sql.kind(stmt, k) {
+                1 => row.push(.Int(Sql.integer(stmt, k)))
+                2 => row.push(.Real(Sql.real(stmt, k)))
+                3 => {
+                    let .Some(s) = Sql.text(stmt, k) else { fail DbError {} }
+                    row.push(.Text(s.to_str() catch { std.Malformed {} => fail DbError {} }))
+                }
+                5 => row.push(.Null)
+                _ => fail DbError {}
+            }
+        }
+        rows.push(move row)
+    }
+    rows
+}
+pub fn has_table(db: Db, name: str) -> bool needs { Sql } fails { DbError } {
+    !query(db, "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", [.Text(name.clone())])?.is_empty()
+}
+pub fn has_profile(db: Db) -> bool needs { Sql } fails { DbError } {
+    !query(db, "SELECT 1 FROM pragma_table_info('samples') WHERE name='profile'", [])?.is_empty()
+}
+test "SQLite round trip" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        execute(db, "CREATE TABLE t (n INTEGER, val REAL, app TEXT, opt TEXT)", [])?
+        many(db, "INSERT INTO t VALUES(?,?,?,?)", [[.Int(3), .Real(4.5), .Text("hello"), .Null]])?
+        let rows = query(db, "SELECT * FROM t WHERE n=?", [.Int(3)])?
+        assert rows[0][1].real()? == 4.5
+        assert rows[0][2].text()? == "hello"
+        assert rows[0][3].opt_int()?.is_none()
+    }
+}
+
+priv fn zstr(s: str) -> Vec<u8> fails { DbError } {
+    let b = std.bytes.of_str(s)
+    if b.contains(0) { fail DbError {} }
+    b.push(0)
+    b
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "journal"
+    version: "1.11.0"
+    toolchain: "0.0.24"
+    entry: "journal.main"
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "clock_gettime", "umask"]
+        linux: Link { libs: ["sqlite3"] }
+    }
+}

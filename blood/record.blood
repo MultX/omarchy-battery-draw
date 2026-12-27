@@ -1,0 +1,120 @@
+namespace journal
+
+priv const KEEP_SECONDS: i64 = 30 * 86400
+
+priv struct Sample {
+    flow: str
+    watts: Option<f64>
+    percent: Option<f64>
+    energy: Option<f64>
+    remaining: Option<f64>
+    battery: Option<bool>
+}
+
+priv fn reading(obj: std.json.Value, key: str, limit: f64) -> Option<f64> {
+    let .Some(field) = obj.get_view(key) else { return .None }
+    let .Some(n) = field.as_f64() else { return .None }
+    if n >= 0.0 && n <= limit { return .Some(n) }
+    .None
+}
+
+priv fn parse_sample(raw: str) -> Sample fails { std.Malformed, std.json.Bad } {
+    if raw.len() > 2048 { fail std.Malformed { at: 0 } }
+    let obj = std.json.Value.parse(raw)?
+    let .Some(field) = obj.get_view("flow") else { fail std.Malformed { at: 0 } }
+    let .Some(flow) = field.as_str() else { fail std.Malformed { at: 0 } }
+    if flow != "charge" && flow != "discharge" && flow != "idle" { fail std.Malformed { at: 0 } }
+    let battery: Option<bool> = .None
+    if obj.get_view("onBattery") is .Some(b) { battery = b.as_bool() }
+    let watts: Option<f64> = if flow == "idle" { .None } else { reading(obj, "watts", 1000.0) }
+    Sample {
+        flow: move flow, watts: watts, battery: battery,
+        percent: reading(obj, "percent", 100.0), energy: reading(obj, "energy", 1000.0),
+        remaining: reading(obj, "seconds", 604800.0)
+    }
+}
+
+priv fn value_cell(value: Option<f64>) -> Cell {
+    if value is .Some(n) { return .Real(n) }
+    .Null
+}
+
+priv fn save_activity(db: Db, now: i64, battery: bool, percent: Option<f64>, a: Activity)
+        needs { Sql } fails { DbError } {
+    execute(db, """
+        CREATE TABLE IF NOT EXISTS battery_activity (
+            time INTEGER PRIMARY KEY, boot TEXT NOT NULL,
+            on_battery INTEGER NOT NULL CHECK (on_battery IN (0, 1)),
+            screen INTEGER CHECK (screen IN (0, 1)),
+            awake REAL NOT NULL, uptime REAL NOT NULL, percent REAL
+        )
+        """, [])?
+    let screen_cell: Cell = if a.screen is .Some(n) { .Int(n) } else { .Null }
+    execute(db, "INSERT OR REPLACE INTO battery_activity VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [.Int(now), .Text(a.boot.clone()), .Int(if battery { 1 } else { 0 }),
+         move screen_cell, .Real(a.awake), .Real(a.uptime), value_cell(percent)])?
+    execute(db, "DELETE FROM battery_activity WHERE time < ?", [.Int(now - KEEP_SECONDS)])?
+}
+
+priv fn store_sample(db: Db, now: i64, sample: Sample, profile: Option<str>,
+                     cpu: Option<Snapshot>, state: Option<Activity>)
+        needs { Sql } fails { DbError } {
+    // The caller closes the connection on error, rolling back the whole sample.
+    execute(db, "BEGIN IMMEDIATE", [])?
+    execute(db, """
+        CREATE TABLE IF NOT EXISTS samples (
+            time INTEGER PRIMARY KEY,
+            flow TEXT NOT NULL CHECK (flow IN ('charge', 'discharge', 'idle')),
+            watts REAL, percent REAL, energy REAL, remaining_seconds REAL,
+            profile TEXT CHECK (profile IN ('power-saver', 'balanced', 'performance'))
+        )
+        """, [])?
+    if !has_profile(db)? {
+        execute(db, "ALTER TABLE samples ADD COLUMN profile TEXT CHECK (profile IN ('power-saver','balanced','performance'))", [])?
+    }
+    let mode: Cell = if profile is .Some(p) { .Text(p.clone()) } else { .Null }
+    execute(db, """
+        INSERT OR REPLACE INTO samples (time, flow, watts, percent, energy, remaining_seconds, profile)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [.Int(now), .Text(sample.flow.clone()), value_cell(sample.watts), value_cell(sample.percent),
+              value_cell(sample.energy), value_cell(sample.remaining), move mode])?
+    execute(db, "DELETE FROM samples WHERE time < ?", [.Int(now - KEEP_SECONDS)])?
+    save_app_cpu(db, now, cpu)?
+    if sample.battery is .Some(battery) {
+        if state is .Some(a) { save_activity(db, now, battery, sample.percent, a)? }
+    }
+    execute(db, "COMMIT", [])?
+}
+
+priv fn record(dir: str, raw: str, now: i64)
+        needs { Sql, Linux, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process }
+        fails { DbError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let sample = parse_sample(raw)?
+    let cpu: Option<Snapshot> = if sample.flow == "discharge" { scan_cpu(false) } else { .None }
+    let state: Option<Activity> = if sample.battery.is_some() { activity() } else { .None }
+    let profile = power_profile()
+    std.sys.Fs.make_dir_all(dir)?
+    let db = open_db("$dir/history.sqlite3", true)?
+    defer close_db(db)
+    store_sample(db, now, sample, profile, cpu, state)?
+}
+
+test "migrate existing database and discard invalid and idle readings" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        execute(db, "CREATE TABLE samples(time INTEGER PRIMARY KEY, flow TEXT, watts REAL, percent REAL, energy REAL, remaining_seconds REAL)", [])?
+        execute(db, "INSERT INTO samples(time,flow) VALUES(1,'charge'), (3000000,'idle')", [])?
+        let sample = parse_sample(r#"{"flow":"idle","onBattery":true,"watts":9,"percent":false,"energy":55,"seconds":-2}"#)?
+        let a = Activity { boot: "boot", screen: .None, awake: 50.0, uptime: 80.0 }
+        store_sample(db, 3000001, sample, .Some("balanced"), .None, .Some(move a))?
+        let rows = query(db, "SELECT watts, percent, energy, remaining_seconds, profile FROM samples ORDER BY time", [])?
+        assert rows.len() == 2
+        assert rows[1][0] is .Null
+        assert rows[1][1] is .Null
+        assert rows[1][2].real()? == 55.0
+        assert rows[1][3] is .Null
+        assert rows[1][4].text()? == "balanced"
+        assert has_table(db, "battery_activity")?
+    }
+}

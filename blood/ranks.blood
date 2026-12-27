@@ -1,0 +1,450 @@
+namespace journal
+
+priv const UNKNOWN_CPU: str = "mtx-unidentified-cpu"
+
+@derive(std.Json)
+pub struct App {
+    pub app: str
+    @std.Json(rename: "cpuSeconds")
+    pub seconds: f64
+    pub share: f64 = 0.0
+    @std.Json(omit_empty)
+    pub category: Option<str> = .None
+    @std.Json(rename: "cpuPercent", omit_empty)
+    pub percent: Option<f64> = .None
+    @std.Json(rename: "pythonTasks", omit_empty)
+    pub tasks: Vec<TaskInfo> = []
+    @std.Json(rename: "morePythonTasks", omit_empty)
+    pub more: Option<u64> = .None
+}
+
+pub struct Ranks {
+    pub apps: Vec<App> = []
+    pub categories: Vec<App> = []
+}
+
+pub fn app_category(app: str) -> str {
+    if app == UNKNOWN_CPU { return "unidentified" }
+    if is_python(app) { return "scripts" }
+    if app.starts_with("omarchy-") { return "system" }
+    match std.text.ascii_lower_str(app) {
+        "brave-browser" | "chromium" | "com.google.chrome" | "firefox" | "app.zen_browser.zen" | "vivaldi" => "browsers"
+        "codex" | "claude" | "com.anthropic.claude" | "opencode" => "ai"
+        "alacritty" | "com.microsoft.vscode" | "com.mitchellh.ghostty" | "dev.warp.warp" | "foot" | "kitty" | "org.wezfurlong.wezterm" | "tmux" => "development"
+        "ffmpeg" | "mpv" | "org.videolan.vlc" | "spotify" => "media"
+        "discord" | "org.telegram.desktop" | "signal" | "slack" => "communication"
+        "com.onepassword.onepassword" | "opensnitch-ui" | "org.keepassxc.keepassxc" => "security"
+        "steam" | "com.valvesoftware.steam" => "games"
+        "node" | "node_repl" | "bash" | "fish" | "sh" | "zsh" => "scripts"
+        "hyprland" | "quickshell" | "udiskie" => "system"
+        _ => "other"
+    }
+}
+
+test "classification and sparse JSON" {
+    assert app_category("com.anthropic.Claude") == "ai"
+    assert app_category("python3.14") == "scripts"
+    let json = std.json.encode(App { app: "test", seconds: 1.5 })
+    assert json.contains("cpuSeconds")
+    assert !json.contains("category")
+    assert !json.contains("pythonTasks")
+}
+
+// Count the tail in both the share denominator and category totals. Only the
+// displayed app list is limited, reserving the last slot for unknown CPU.
+priv fn rank_apps(rows: [Vec<Cell>]) -> Ranks fails { DbError } {
+    let total = 0.0
+    let totals: Map<str, f64> = Map.new()
+    let result = Ranks {}
+    let unknown = 0.0
+    for row in rows {
+        let app = row[0].text()?
+        if !valid_app(app) { continue }
+        let seconds = row[1].real()?
+        total += seconds
+        let category = app_category(app)
+        let subtotal = totals.lookup(category) ?? 0.0
+        totals.insert(category.clone(), subtotal + seconds)
+        if app == UNKNOWN_CPU {
+            unknown = seconds
+        } else if result.apps.len() < 128 {
+            result.apps.push(App { app, seconds, category: .Some(category) })
+        }
+    }
+    if unknown > 0.0 {
+        if result.apps.len() == 128 { result.apps.truncate(127) }
+        result.apps.push(App { app: UNKNOWN_CPU, seconds: unknown, category: .Some("unidentified") })
+    }
+    for row in mut result.apps {
+        row.share = row.seconds / total
+    }
+    for app in totals.keys_view() {
+        let seconds = totals.lookup(app) ?? 0.0
+        result.categories.push(App { app: app.clone(), seconds, share: seconds / total })
+    }
+    result.categories.sort_by { a, b =>
+        if a.seconds == b.seconds { std.text.cmp(a.app, b.app) }
+        else if a.seconds > b.seconds { .Less }
+        else { .Greater }
+    }
+    result
+}
+
+pub fn top_apps(db: Db, since: i64, now: i64) -> Ranks needs { Sql } fails { DbError } {
+    if !has_table(db, "app_cpu_samples")? { return Ranks {} }
+    let sql = """
+        SELECT CASE WHEN app IN ('gtk-launch','xdg-terminal-exec','tmux-spawn','foot','footclient',
+                                 'kitty','Alacritty','alacritty','com.mitchellh.ghostty','org.wezfurlong.wezterm')
+                    THEN 'mtx-unidentified-cpu'
+                    WHEN instr(app, 'mtx-terminal.') = 1 THEN substr(app, length('mtx-terminal.') + 1)
+                    ELSE CASE app WHEN '1password' THEN 'com.onepassword.OnePassword'
+                                  WHEN 'warp-terminal' THEN 'dev.warp.Warp' WHEN 'warp' THEN 'dev.warp.Warp'
+                                  WHEN 'brave' THEN 'brave-browser'
+                                  WHEN 'claude-desktop' THEN 'com.anthropic.Claude'
+                                  WHEN 'org.mozilla.firefox' THEN 'firefox'
+                                  WHEN 'org.chromium.Chromium' THEN 'chromium'
+                                  ELSE app END END AS application,
+               SUM(1.0 * usec * (time - max(start, ?)) / (time - start)) / 1000000 AS seconds
+        FROM app_cpu_samples WHERE time > ? AND time <= ? AND time > start
+        GROUP BY application HAVING seconds > 0 ORDER BY seconds DESC, application
+        """
+    let rows = query(db, sql, [.Int(since), .Int(since), .Int(now)])?
+    rank_apps(rows)?
+}
+
+test "the ranking cap retains unknown CPU and includes the tail in category totals" {
+    let input: Vec<Vec<Cell>> = []
+    for i in 0..130 {
+        input.push([.Text("app$i"), .Real(1.0)])
+    }
+    input.push([.Text(UNKNOWN_CPU), .Real(1.0)])
+    input.push([.Text("firefox"), .Real(0.25)])
+    let result = rank_apps(input)?
+    assert result.apps.len() == 128
+    assert result.apps[127].app == UNKNOWN_CPU
+    assert result.apps[0].share == 1.0 / 131.25
+    assert result.categories.len() == 3
+    assert result.categories[0].seconds == 130.0
+    assert result.categories[2].app == "browsers"
+}
+
+@derive(Copy)
+priv struct CpuTime {
+    start: i64
+    usec: i64
+}
+
+priv fn add_cpu(mut totals: Map<str, CpuTime>, app: str, stamp: i64, delta: i64) {
+    if delta <= 0 { return }
+    let old = totals.lookup(app) ?? CpuTime { start: stamp, usec: 0 }
+    totals.insert(app.clone(), CpuTime { start: std.num.min(stamp, old.start), usec: old.usec + delta })
+}
+
+// A process can move groups and a PID can be reused. Only count observations
+// that match the same scope, PID, process start time and app on the same boot.
+priv fn cpu_deltas(now: i64, current: Snapshot, scopes: [Vec<Cell>], members: [Vec<Cell>])
+    -> Map<str, CpuTime> fails { DbError } {
+    let counters: Map<(i64, str), i64> = Map.new()
+    for scope in current.scopes {
+        counters.insert((scope.inode, scope.app.clone()), scope.usage)
+    }
+    let processes: Map<(i64, i64, i64, str), i64> = Map.new()
+    for m in current.members {
+        processes.insert((m.inode, m.pid, m.born, m.app.clone()), m.usage)
+    }
+    let transfers: Map<(i64, i64), Map<str, i64>> = Map.new()
+    for row in members {
+        let stamp = row[4].int()?
+        let usage = row[5].int()?
+        if stamp >= now || stamp < now - 150 || usage < 0 { continue }
+        let inode = row[0].int()?
+        let app = row[3].text()?
+        let key = (inode, row[1].int()?, row[2].int()?, app.clone())
+        let .Some(new_usage) = processes.lookup(key) else { continue }
+        if new_usage <= usage { continue }
+        let owners = transfers.take_or((inode, stamp), Map.new())
+        let existing = owners.lookup(app) ?? 0
+        let amount = std.num.min(new_usage - usage, 4096000000 * (now - stamp))
+        owners.insert(app, existing + amount)
+        transfers.insert((inode, stamp), owners)
+    }
+    let totals: Map<str, CpuTime> = Map.new()
+    for row in scopes {
+        let stamp = row[2].int()?
+        let usage = row[3].int()?
+        if stamp >= now || stamp < now - 150 || usage < 0 { continue }
+        let inode = row[0].int()?
+        let app = row[1].text()?
+        let .Some(new_usage) = counters.lookup((inode, app.clone())) else { continue }
+        let delta = new_usage - usage
+        if delta <= 0 || delta > 4096000000 * (now - stamp) { continue }
+        // The scope total includes all members. Transfer rather than add their CPU.
+        if transfers.get_view((inode, stamp)) is .Some(owners) {
+            for owner in owners.keys_view() {
+                let moved = std.num.min(delta, owners.lookup(owner) ?? 0)
+                if is_shared(owner) {
+                    add_cpu(mut totals, "mtx-terminal.$owner", stamp, moved)
+                } else {
+                    add_cpu(mut totals, owner, stamp, moved)
+                }
+                delta -= moved
+            }
+        }
+        if is_shared(app) {
+            add_cpu(mut totals, UNKNOWN_CPU, stamp, delta)
+        } else {
+            add_cpu(mut totals, app, stamp, delta)
+        }
+    }
+    totals
+}
+
+priv fn clear_cpu(db: Db) needs { Sql } fails { DbError } {
+    execute(db, "DELETE FROM app_cpu_baseline", [])?
+    execute(db, "DELETE FROM app_cpu_members", [])?
+}
+
+priv fn record_cpu(db: Db, now: i64, current: Snapshot) needs { Sql } fails { DbError } {
+    let scopes = query(db, "SELECT inode, app, time, usage FROM app_cpu_baseline WHERE boot = ?", [.Text(current.boot.clone())])?
+    for row in scopes {
+        // A second notification in the same second must not move the baseline.
+        if row[2].int()? == now { return }
+    }
+    let members = query(db, "SELECT inode, pid, born, app, time, usage FROM app_cpu_members WHERE boot = ?", [.Text(current.boot.clone())])?
+    let totals = cpu_deltas(now, current, scopes, members)?
+    let samples: Vec<Vec<Cell>> = []
+    for name in totals.keys_view() {
+        let .Some(cpu) = totals.lookup(name) else { continue }
+        samples.push([.Int(now), .Int(cpu.start), .Text(name.clone()), .Int(cpu.usec)])
+    }
+    many(db, "INSERT OR REPLACE INTO app_cpu_samples VALUES (?, ?, ?, ?)", samples)?
+    clear_cpu(db)?
+    let baseline: Vec<Vec<Cell>> = []
+    for s in current.scopes {
+        baseline.push([.Int(s.inode), .Text(s.app.clone()), .Text(current.boot.clone()), .Int(now), .Int(s.usage)])
+    }
+    many(db, "INSERT INTO app_cpu_baseline VALUES (?, ?, ?, ?, ?)", baseline)?
+    let entries: Vec<Vec<Cell>> = []
+    for m in current.members {
+        entries.push([.Int(m.inode), .Int(m.pid), .Int(m.born), .Text(m.app.clone()),
+                      .Text(current.boot.clone()), .Int(now), .Int(m.usage)])
+    }
+    many(db, "INSERT INTO app_cpu_members VALUES (?, ?, ?, ?, ?, ?, ?)", entries)?
+}
+
+priv fn prepare_cpu(db: Db) needs { Sql } fails { DbError } {
+    execute(db, """
+        CREATE TABLE IF NOT EXISTS app_cpu_baseline (
+          inode INTEGER NOT NULL, app TEXT NOT NULL, boot TEXT NOT NULL,
+          time INTEGER NOT NULL, usage INTEGER NOT NULL, PRIMARY KEY (inode, app)
+        ) WITHOUT ROWID
+        """, [])?
+    execute(db, """
+        CREATE TABLE IF NOT EXISTS app_cpu_samples (
+          time INTEGER NOT NULL, start INTEGER NOT NULL, app TEXT NOT NULL,
+          usec INTEGER NOT NULL, PRIMARY KEY (time, app)
+        ) WITHOUT ROWID
+        """, [])?
+    execute(db, """
+        CREATE TABLE IF NOT EXISTS app_cpu_members (
+          inode INTEGER NOT NULL, pid INTEGER NOT NULL, born INTEGER NOT NULL,
+          app TEXT NOT NULL, boot TEXT NOT NULL, time INTEGER NOT NULL, usage INTEGER NOT NULL,
+          PRIMARY KEY (inode, pid, born, app)
+        ) WITHOUT ROWID
+        """, [])?
+}
+
+pub fn save_app_cpu(db: Db, now: i64, snapshot: Option<Snapshot>) needs { Sql } fails { DbError } {
+    prepare_cpu(db)?
+    execute(db, "DELETE FROM app_cpu_samples WHERE time < ?", [.Int(now - 30 * 86400)])?
+    if snapshot is .Some(current) {
+        record_cpu(db, now, current)?
+    } else {
+        clear_cpu(db)?
+    }
+}
+
+priv struct TaskUsage {
+    info: TaskInfo
+    usec: i64
+}
+
+priv fn task_order(a: TaskUsage, b: TaskUsage) -> Ordering {
+    if a.usec > b.usec { return .Less }
+    if a.usec < b.usec { return .Greater }
+    if a.info.kind != b.info.kind { return std.text.cmp(a.info.kind, b.info.kind) }
+    if a.info.name != b.info.name { return std.text.cmp(a.info.name, b.info.name) }
+    if a.info.parent != b.info.parent { return std.text.cmp(a.info.parent, b.info.parent) }
+    std.text.cmp(a.info.scope, b.info.scope)
+}
+
+// Task details only live in memory. Attribute activity when both process
+// identity and sanitized metadata are stable across the one-second sample.
+priv fn attach_tasks(mut apps: Vec<App>, before: Snapshot, after: Snapshot) {
+    let previous: Map<(i64, i64, i64, str), u64> = Map.new()
+    for i in 0..before.members.len() {
+        let m = before.members[i]
+        if m.task.is_some() { previous.insert((m.inode, m.pid, m.born, m.app.clone()), i) }
+    }
+    let timings: Map<str, Vec<TaskUsage>> = Map.new()
+    for m in after.members {
+        let .Some(info) = m.task else { continue }
+        let .Some(index) = previous.lookup((m.inode, m.pid, m.born, m.app.clone())) else { continue }
+        let old = before.members[index]
+        if old.task != m.task || old.usage >= m.usage { continue }
+        let delta = m.usage - old.usage
+        let tasks = timings.take_or(m.app, [])
+        let merged = for item in mut tasks {
+            if item.info == info {
+                item.usec += delta
+                break true
+            }
+        } else { false }
+        if !merged { tasks.push(TaskUsage { info: info.clone(), usec: delta }) }
+        timings.insert(m.app.clone(), tasks)
+    }
+    for row in mut apps {
+        let .Some(tasks) = timings.remove(row.app) else { continue }
+        tasks.sort_by(task_order)
+        for i in 0..std.num.min(tasks.len(), 3) {
+            row.tasks.push(tasks[i].info.clone())
+        }
+        if tasks.len() > 3 { row.more = .Some(tasks.len() - 3) }
+    }
+}
+
+// db is a fresh in-memory database. Reuse the historical attribution and
+// ranking rules, using synthetic adjacent timestamps only to calculate deltas.
+pub fn live_apps(db: Db, before: Snapshot, after: Snapshot, elapsed: f64) -> Ranks
+    needs { Sql } fails { DbError } {
+    if elapsed <= 0.0 || elapsed >= 5.0 || before.boot != after.boot { return Ranks {} }
+    prepare_cpu(db)?
+    record_cpu(db, 1, before)?
+    record_cpu(db, 2, after)?
+    let result = top_apps(db, 1, 2)?
+    for row in mut result.categories {
+        row.percent = .Some(100.0 * row.seconds / elapsed)
+    }
+    for row in mut result.apps {
+        row.percent = .Some(100.0 * row.seconds / elapsed)
+    }
+    attach_tasks(mut result.apps, before, after)
+    result
+}
+
+test "live CPU keeps inclusive totals, resolves stable tasks and ignores reused PIDs" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        let task = TaskInfo { kind: "script", name: "tool.py", parent: "bash", scope: "gtk-launch" }
+        let before = Snapshot {
+            boot: "boot"
+            scopes: [Scope { inode: 1, app: "gtk-launch", usage: 1000000 }]
+            members: [
+                Member { inode: 1, pid: 42, born: 50, app: "python3.14", usage: 500000, task: .Some(task.clone()) },
+                Member { inode: 1, pid: 43, born: 90, app: "firefox", usage: 400000, task: .None }
+            ]
+        }
+        let after = Snapshot {
+            boot: "boot"
+            scopes: [Scope { inode: 1, app: "gtk-launch", usage: 1500000 }]
+            members: [
+                Member { inode: 1, pid: 42, born: 50, app: "python3.14", usage: 800000, task: .Some(task.clone()) },
+                Member { inode: 1, pid: 43, born: 91, app: "firefox", usage: 500000, task: .None }
+            ]
+        }
+        let result = live_apps(db, before, after, 1.25)?
+        assert result.apps.len() == 2
+        assert result.apps[0].app == "python3.14"
+        assert result.apps[0].percent == .Some(24.0)
+        assert result.apps[0].tasks.len() == 1
+        assert result.apps[0].tasks[0] == task
+        assert result.apps[1].app == UNKNOWN_CPU
+        assert result.apps[1].percent == .Some(16.0)
+        let encoded = std.json.encode(result.apps)
+        assert encoded.contains("pythonTasks")
+        assert encoded.contains("cpuPercent")
+        assert !encoded.contains("morePythonTasks")
+        assert result.categories[0].percent == .Some(24.0)
+        assert live_apps(db, before, after, 5.0)?.apps.is_empty()
+    }
+}
+
+test "CPU preserves same-second baseline, clips to the time window and clears on AC" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        let initial = Snapshot {
+            boot: "boot"
+            scopes: [Scope { inode: 1, app: "brave", usage: 200000 },
+                     Scope { inode: 2, app: "brave-browser", usage: 300000 }]
+            members: []
+        }
+        let later = Snapshot {
+            boot: "boot"
+            scopes: [Scope { inode: 1, app: "brave", usage: 800000 },
+                     Scope { inode: 2, app: "brave-browser", usage: 900000 }]
+            members: []
+        }
+        save_app_cpu(db, 1000, .Some(initial))?
+        save_app_cpu(db, 1000, .Some(later.clone()))?
+        save_app_cpu(db, 1060, .Some(later))?
+        let result = top_apps(db, 1030, 1060)?
+        assert result.apps.len() == 1
+        assert result.apps[0].app == "brave-browser"
+        assert result.apps[0].seconds == 0.6
+        assert result.apps[0].share == 1.0
+        save_app_cpu(db, 1120, .None)?
+        assert query(db, "SELECT * FROM app_cpu_baseline", [])?.is_empty()
+        assert query(db, "SELECT * FROM app_cpu_members", [])?.is_empty()
+    }
+}
+
+test "a measured terminal process stays separate from legacy terminal scope history" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        let sample = Snapshot {
+            boot: "same"
+            scopes: [Scope { inode: 1, app: "foot", usage: 0 }]
+            members: [Member { inode: 1, pid: 42, born: 50, app: "foot", usage: 0, task: .None }]
+        }
+        let next = Snapshot {
+            boot: "same"
+            scopes: [Scope { inode: 1, app: "foot", usage: 200000 }]
+            members: [Member { inode: 1, pid: 42, born: 50, app: "foot", usage: 100000, task: .None }]
+        }
+        save_app_cpu(db, 1000, .Some(sample))?
+        save_app_cpu(db, 1060, .Some(next))?
+        execute(db, "INSERT INTO app_cpu_samples VALUES (1000, 940, 'foot', 500000)", [])?
+        let result = top_apps(db, 940, 1060)?
+        assert result.apps.len() == 2
+        assert result.apps[0].app == "foot"
+        assert result.apps[0].seconds == 0.1
+        assert result.apps[1].app == UNKNOWN_CPU
+        assert result.apps[1].seconds == 0.6
+    }
+}
+
+test "live task details aggregate stable names and drop unstable parents and idle tasks" {
+    let before = Snapshot { boot: "boot", scopes: [], members: [] }
+    let after = Snapshot { boot: "boot", scopes: [], members: [] }
+    let names: Vec<str> = ["a", "a", "b", "c", "d", "unstable", "idle"]
+    let usage: Vec<i64> = [2, 3, 4, 4, 2, 100, 0]
+    for i in 0..names.len() {
+        let info = TaskInfo { kind: "script", name: names[i].clone(), parent: "bash", scope: "foot" }
+        let m = Member { inode: 1, pid: i.to_i64() + 10, born: 1, app: "python3", usage: 0, task: .Some(info.clone()) }
+        before.members.push(m.clone())
+        if names[i] == "unstable" { info.parent = "other" }
+        m.task = .Some(info)
+        m.usage = usage[i]
+        after.members.push(m)
+    }
+    let rows: Vec<App> = [App { app: "python3", seconds: 1.0 }]
+    attach_tasks(mut rows, before, after)
+    assert rows[0].tasks.len() == 3
+    assert rows[0].tasks[0].name == "a"
+    assert rows[0].tasks[1].name == "b"
+    assert rows[0].tasks[2].name == "c"
+    assert rows[0].more == .Some(1)
+}

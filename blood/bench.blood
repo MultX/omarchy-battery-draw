@@ -1,0 +1,21 @@
+namespace journal
+
+// Reuse 30 internal sessions so the benchmark excludes JSON and process startup.
+pub fn bench_observed_capacity(mut b: std.perf.Bencher) -> u64 {
+    let sessions: Vec<Session> = []
+    for i in 0..30 {
+        sessions.push(Session {
+            flow: "discharge"
+            wh: .Some(9.25 + i.to_f64() / 50.0)
+            measured: 900 + i.to_i64()
+            start_percent: std.json.Value.from_u64(95)
+            end_percent: std.json.Value.from_u64(65)
+        })
+    }
+    let sum: u64 = 0
+    while b.step() {
+        let .Some(estimate) = observed_capacity(sessions) ?? .None else { return 0 }
+        sum = sum.wrapping_add(estimate.wh.to_bits())
+    }
+    sum
+}

@@ -1,0 +1,464 @@
+namespace journal
+
+pub struct Snapshot {
+    pub boot: str
+    pub scopes: Vec<Scope> = []
+    pub members: Vec<Member> = []
+}
+
+pub struct Scope {
+    pub inode: i64
+    pub app: str
+    pub usage: i64
+}
+
+pub struct Member {
+    pub inode: i64
+    pub pid: i64
+    pub born: i64
+    pub app: str
+    pub usage: i64
+    pub task: Option<TaskInfo> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct TaskInfo {
+    pub kind: str
+    pub name: str
+    pub parent: str = ""
+    pub scope: str = ""
+}
+
+priv fn safe_name(s: str, script: bool) -> bool {
+    if s.is_empty() || s.len() > 96 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || (c == '_' && (script || i > 0)) { continue }
+        if i == 0 || (c != '+' && c != '-' && c != '.') { return false }
+    }
+    true
+}
+
+pub fn valid_app(app: str) -> bool { safe_name(app, false) }
+
+priv fn decimal_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn hex_token(s: str, width: u64) -> bool {
+    if s.len() != width { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_hexdigit(c) || std.text.is_ascii_upper(c) { return false }
+    }
+    true
+}
+
+pub fn is_python(app: str) -> bool {
+    if app == "python" || app == "python2" || app == "python3" { return true }
+    (app.starts_with("python2.") || app.starts_with("python3.")) && decimal_digits(app[8..])
+}
+
+priv fn launcher(app: str) -> bool {
+    app == "gtk-launch" || app == "xdg-terminal-exec" || app == "tmux-spawn"
+}
+
+pub fn is_shared(app: str) -> bool {
+    launcher(app) || app == "foot" || app == "footclient" || app == "kitty"
+        || app == "Alacritty" || app == "alacritty" || app == "com.mitchellh.ghostty"
+        || app == "org.wezfurlong.wezterm"
+}
+
+priv fn check_members(app: str) -> bool {
+    is_shared(app) || app == "org.chromium.Chromium" || app == "chromium"
+        || app == "chrome" || app == "google-chrome" || app == "com.google.Chrome"
+}
+
+priv fn browser_helper(name: str) -> bool {
+    name == "chromium" || name == "chrome" || name == "chrome-headless-shell"
+        || name == "headless_shell" || name == "chrome_crashpad_handler"
+}
+
+priv fn shared_helper(name: str) -> bool {
+    browser_helper(name) || name == "electron" || name == "qtwebengineprocess"
+        || name == "webkitnetworkprocess" || name == "webkitwebprocess"
+}
+
+priv fn wrapper(name: str) -> bool {
+    launcher(name) || name == "bwrap" || name == "env" || name == "sh" || name == "bash"
+        || name == "fish" || name == "zsh" || name == "systemd" || name == "systemd-run"
+}
+
+priv fn canonical_exe(name: str) -> str {
+    match name {
+        "brave" => "brave-browser"
+        "claude-desktop" => "com.anthropic.Claude"
+        "codex-code-mode-host" => "codex"
+        "footclient" => "foot"
+        "steamwebhelper" => "steam"
+        _ => name.clone()
+    }
+}
+
+priv fn executable_app(name: str) -> str {
+    if !valid_app(name) || launcher(name) || shared_helper(name) { return "" }
+    canonical_exe(name)
+}
+
+priv fn scope_name(unit: str) -> str {
+    if unit.starts_with("app-") && unit.ends_with("@autostart.service") {
+        let name = unit[4..unit.len() - 18].clone().replace(r"\x2d", "-")
+        return if valid_app(name) { name } else { "" }
+    }
+    if !unit.ends_with(".scope") { return "" }
+    let stem = unit[..unit.len() - 6]
+    if stem.starts_with("tmux-spawn-") {
+        let p = stem[11..].clone().split("-")
+        if p.len() == 5 && hex_token(p[0], 8) && hex_token(p[1], 4) &&
+            hex_token(p[2], 4) && hex_token(p[3], 4) && hex_token(p[4], 12) { return "tmux-spawn" }
+    }
+    if !stem.starts_with("app-") { return "" }
+    let start: u64 = if stem.starts_with("app-Hyprland-") { 13 } else { 4 }
+    let end = stem.rfind("-") ?? stem.len()
+    let trim = end >= start && end < stem.len() &&
+        (hex_token(stem[end + 1..], 8) || decimal_digits(stem[end + 1..]))
+    let stop = if trim { end } else { stem.len() }
+    let name = stem[start..stop].clone().replace(r"\x2d", "-")
+    if valid_app(name) { name } else { "" }
+}
+
+test "safe application identities" {
+    assert scope_name(r"app-Hyprland-xdg\x2dterminal\x2dexec-11aabbcc.scope") == "xdg-terminal-exec"
+    assert scope_name("app-org.chromium.Chromium-123.scope") == "org.chromium.Chromium"
+    assert scope_name("app-com.onepassword.OnePassword@autostart.service") == "com.onepassword.OnePassword"
+    assert scope_name("tmux-spawn-00000000-0000-0000-0000-000000000000.scope") == "tmux-spawn"
+    assert scope_name("app-<b>markup</b>-100.scope") == ""
+    assert is_python("python3.14") && !is_python("python3.14x")
+}
+
+priv fn proc_args(path: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$path/cmdline", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(limit)
+    let n = std.sys.Fs.read_some_max(fd, mut buf, limit)?
+    let args: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..n {
+        if buf.view_of()[i] == 0 {
+            args.push(buf.to_str_range(start, i) ?? "")
+            start = i + 1
+        }
+    }
+    // Omit the final field if the bounded read ended midway through it.
+    args
+}
+
+priv fn valid_module(s: str) -> bool {
+    if s.is_empty() || s.len() > 96 { return false }
+    let first = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' {
+            if first { return false }
+            first = true
+        } else {
+            if c != '_' && !std.text.is_ascii_alpha(c) && (first || !std.text.is_ascii_digit(c)) { return false }
+            first = false
+        }
+    }
+    !first
+}
+
+priv struct PythonInfo {
+    app: str = ""
+    task: Option<TaskInfo> = .None
+}
+
+// Keep only safe display labels and a small allowlist of known entrypoints.
+// Never persist an argument, path, command or source string from /proc.
+priv fn python_info(args: [str]) -> PythonInfo {
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            i += 1
+            break
+        }
+        if arg == "-" || !arg.starts_with("-") { break }
+        i += 1
+        if arg == "--check-hash-based-pycs" {
+            i += 1
+            continue
+        }
+        for j in 1..arg.len() {
+            let flag = arg.byte(j)
+            if flag == 'c' { return PythonInfo { task: .Some(TaskInfo { kind: "inline", name: "" }) } }
+            if flag == 'm' {
+                let module = if j + 1 < arg.len() { arg[j + 1..].clone() }
+                    else if i < args.len() { args[i].clone() } else { "" }
+                if !valid_module(module) { return PythonInfo {} }
+                return PythonInfo { task: .Some(TaskInfo { kind: "module", name: module }) }
+            }
+            if flag == 'W' || flag == 'X' {
+                if j + 1 == arg.len() { i += 1 }
+                break
+            }
+            let flags = "bBdEiIOPqRsSuvx"
+            let known = false
+            for k in 0..flags.len() {
+                if flags.byte(k) == flag { known = true }
+            }
+            if !known { return PythonInfo {} }
+        }
+    }
+    if i >= args.len() { return PythonInfo {} }
+    let target = args[i]
+    if target == "-" { return PythonInfo { task: .Some(TaskInfo { kind: "stdin", name: "" }) } }
+    let name = std.path.file_name(target) ?? ""
+    if target.ends_with("/") || !safe_name(name, true) { return PythonInfo {} }
+    let app = if target == "/usr/bin/opensnitch-ui" { "opensnitch-ui" } else { "" }
+    PythonInfo { app, task: .Some(TaskInfo { kind: "script", name }) }
+}
+
+priv fn browser_owner(dir: str, name: str) -> str {
+    if dir == "/opt/google/chrome" && (name == "chrome" || name == "chrome_crashpad_handler") {
+        return "com.google.Chrome"
+    }
+    if dir == "/usr/lib/chromium" && (name == "chromium" || name == "chrome_crashpad_handler") {
+        return "chromium"
+    }
+    ""
+}
+
+priv fn exe_owner(dir: str, name: str) -> str {
+    if (dir == "/opt/brave-bin" || dir == "/opt/brave.com/brave") &&
+        (name == "brave" || name == "brave-browser" || name == "chrome_crashpad_handler") {
+        return "brave-browser"
+    }
+    if dir == "/opt/1Password" && (name == "1password" || name == "chrome_crashpad_handler") {
+        return "com.onepassword.OnePassword"
+    }
+    if dir.ends_with("/versions") && !name.is_empty() && std.text.is_ascii_digit(name.byte(0)) {
+        let parent = std.path.parent(dir) ?? ""
+        let candidate = std.path.file_name(parent) ?? ""
+        if valid_app(candidate) { return canonical_exe(candidate.lower()) }
+    }
+    ""
+}
+
+test "Python labels omit paths, arguments and inline code" {
+    let opts: Vec<str> = ["python", "-IB", "-X", "utf8", "/test/_worker.py", "extra"]
+    assert python_info(opts).task == .Some(TaskInfo { kind: "script", name: "_worker.py" })
+    let module: Vec<str> = ["python", "-Bmmodule.name", "extra"]
+    assert python_info(module).task == .Some(TaskInfo { kind: "module", name: "module.name" })
+    let inline_args: Vec<str> = ["python", "-c", "code"]
+    assert python_info(inline_args).task == .Some(TaskInfo { kind: "inline", name: "" })
+    let bad: Vec<str> = ["python3", "-m", "a.invalid-name"]
+    assert python_info(bad).task.is_none()
+    let ui: Vec<str> = ["python3", "--", "/usr/bin/opensnitch-ui"]
+    assert python_info(ui).app == "opensnitch-ui"
+}
+
+priv struct ProcessStat {
+    parent: i64
+    born: i64
+    usage: i64
+    comm: str
+}
+
+// Linux procfs uses USER_HZ (100 on x86_64) regardless of the kernel timer frequency.
+priv const USEC_PER_TICK: i64 = 10000
+
+priv fn parse_stat(text: str) -> Option<ProcessStat> {
+    // comm may itself contain spaces and right parentheses.
+    let start = text.find(" (") ?? text.len()
+    let end = text.rfind(") ") ?? text.len()
+    if start + 2 > end || end == text.len() { return .None }
+    let fields = text[end + 2..].clone().split_whitespace()
+    if fields.len() < 20 { return .None }
+    let parent = std.num.parse_i64(fields[1]) ?? -1
+    let born = std.num.parse_i64(fields[19]) ?? -1
+    let user = std.num.parse_i64(fields[11]) ?? -1
+    let system = std.num.parse_i64(fields[12]) ?? -1
+    if parent < 0 || born < 0 || user < 0 || system < 0 ||
+        user > std.i64.MAX / USEC_PER_TICK - system { return .None }
+    .Some(ProcessStat { parent, born, usage: (user + system) * USEC_PER_TICK, comm: text[start + 2..end].clone() })
+}
+
+priv struct ProcInfo {
+    stat: ProcessStat
+    name: str
+    owned: str
+    browser: str
+    py: PythonInfo
+}
+
+priv fn read_process(path: str) -> Option<ProcInfo> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$path/stat") ?? ""
+    let .Some(stat) = parse_stat(text) else { return .None }
+    let link = std.sys.Fs.read_link("$path/exe") ?? ""
+    let exe = link.strip_suffix(" (deleted)") ?? link.clone()
+    let name = std.path.file_name(exe) ?? ""
+    if name.is_empty() { return .None }
+    let dir = std.path.parent(exe) ?? ""
+    let owned = exe_owner(dir, name)
+    let py = if is_python(name) { python_info(proc_args(path, 4096) ?? []) } else { PythonInfo {} }
+    let browser = browser_owner(dir, name)
+    .Some(ProcInfo { stat, name: name.lower(), owned, browser, py })
+}
+
+priv struct ProbeCache {
+    root: str
+    cache: Map<i64, Option<ProcInfo>> = Map.new()
+    probes: u64 = 0
+}
+
+priv fn ProbeCache.process(mut c: ProbeCache, pid: i64) -> Option<ProcInfo> needs { std.sys.Fs } {
+    if pid < 1 || pid >= 2147483648 { return .None }
+    if c.cache.lookup(pid) is .Some(hit) { return hit.clone() }
+    if c.probes >= 128 || c.cache.len() >= 512 { return .None }
+    c.probes += 1
+    let found = read_process("${c.root}/$pid")
+    c.cache.insert(pid, found.clone())
+    found
+}
+
+priv fn ProbeCache.owner(mut c: ProbeCache, p: ProcInfo, shared: bool) -> str needs { std.sys.Fs } {
+    if !p.owned.is_empty() { return p.owned.clone() }
+    if shared && !p.browser.is_empty() { return p.browser.clone() }
+    if shared && !p.py.app.is_empty() { return p.py.app.clone() }
+    let parent = p.stat.parent
+    let born = p.stat.born
+    for _ in 0..16 {
+        let .Some(ancestor) = c.process(parent) else { break }
+        if ancestor.stat.born > born { break }
+        parent = ancestor.stat.parent
+        born = ancestor.stat.born
+        if !ancestor.owned.is_empty() && shared_helper(p.name) { return ancestor.owned.clone() }
+        if shared && (p.name == "node" || p.name == "node_repl") && ancestor.name == "codex" {
+            return "codex"
+        }
+        if shared && shared_helper(p.name) && !wrapper(ancestor.name) {
+            if !ancestor.browser.is_empty() { return ancestor.browser.clone() }
+            let app = executable_app(ancestor.name)
+            if !app.is_empty() { return app }
+        }
+    }
+    if shared { executable_app(p.name) } else { "" }
+}
+
+priv fn ProbeCache.parent_name(mut c: ProbeCache, stat: ProcessStat) -> str needs { std.sys.Fs } {
+    let pid = stat.parent
+    if pid < 1 || pid >= 2147483648 { return "" }
+    if c.process(pid) is .Some(parent) {
+        return if parent.stat.born <= stat.born && valid_app(parent.name) { parent.name.clone() } else { "" }
+    }
+    let text = std.sys.Fs.read_text("${c.root}/$pid/stat") ?? ""
+    if parse_stat(text) is .Some(parent) && parent.born <= stat.born && valid_app(parent.comm) {
+        return parent.comm.clone()
+    }
+    ""
+}
+
+priv fn scan_members(mut probes: ProbeCache, mut out: Vec<Member>, path: str, scope: Scope, details: bool) needs { std.sys.Fs } {
+    probes.probes = 0
+    let shared = is_shared(scope.app)
+    let text = std.sys.Fs.read_text("$path/cgroup.procs") ?? ""
+    let pids = text.lines()
+    // cgroup.procs may repeat a PID while processes migrate between groups.
+    let seen: Set<i64> = Set.new()
+    for i in 0..std.num.min(pids.len(), 128) {
+        let pid = std.num.parse_i64(pids[i]) ?? -1
+        if !seen.insert(pid) { continue }
+        let .Some(p) = probes.process(pid) else { continue }
+        let app = probes.owner(p, shared)
+        if app.is_empty() { continue }
+        let member = Member { inode: scope.inode, pid, born: p.stat.born, app, usage: p.stat.usage }
+        if p.py.task is .Some(task) && details {
+            member.task = .Some(TaskInfo {
+                kind: task.kind.clone()
+                name: task.name.clone()
+                parent: probes.parent_name(p.stat)
+                scope: scope.app.clone()
+            })
+        }
+        out.push(member)
+    }
+}
+
+priv fn usage_usec(text: str) -> i64 {
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() == 2 && fields[0] == "usage_usec" {
+            return std.num.parse_i64(fields[1]) ?? -1
+        }
+    }
+    -1
+}
+
+priv fn scan_tree(root: str, proc_root: str, boot: str, details: bool) -> Option<Snapshot> needs { std.sys.Fs } {
+    let snap = Snapshot { boot: boot.clone() }
+    let probes = ProbeCache { root: proc_root.clone() }
+    let stack: Vec<str> = [root.clone()]
+    let budget: u64 = 512
+    while stack.try_pop() is .Some(folder) {
+        let .Ok(entries) = try std.sys.Fs.list(folder) else {
+            if folder == root { return .None }
+            continue
+        }
+        for entry in entries {
+            if budget == 0 { break }
+            if !(entry.kind is .Dir) { continue }
+            budget -= 1
+            let path = "$folder/${entry.name}"
+            if entry.name.ends_with(".slice") {
+                stack.push(path)
+                continue
+            }
+            let app = scope_name(entry.name)
+            if app.is_empty() { continue }
+            let inode = scope_inode(path) ?? 0
+            if inode <= 0 { continue }
+            let stats = std.sys.Fs.read_text("$path/cpu.stat") ?? ""
+            let usage = usage_usec(stats)
+            if usage < 0 { continue }
+            let scope = Scope { inode, app, usage }
+            if check_members(scope.app) {
+                scan_members(mut probes, mut snap.members, path, scope, details)
+            }
+            snap.scopes.push(scope)
+        }
+        if budget == 0 { break }
+    }
+    .Some(snap)
+}
+
+priv fn scope_inode(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .Dir) || st.inode > std.i64.MAX.to_u64() { return 0 }
+    st.inode.to_i64()
+}
+
+pub fn scan_cpu(details: bool) -> Option<Snapshot> needs { std.sys.Fs } {
+    let .Some(uid) = std.os.current_euid() else { return .None }
+    let root = "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice"
+    let .Some(boot) = read_boot() else { return .None }
+    if (scope_inode(root) ?? 0) <= 0 { return .None }
+    scan_tree(root, "/proc", boot, details)
+}
+
+test "proc stat fields and malformed inputs" {
+    let text = "123 (name with ) in it) S 12 0 0 0 0 0 0 0 0 0 15 3 0 0 0 0 0 0 127"
+    let .Some(p) = parse_stat(text) else {
+        assert false
+        return
+    }
+    assert p.parent == 12 && p.born == 127 && p.usage == 180000
+    assert p.comm == "name with ) in it"
+    assert parse_stat("123 (name) S 1").is_none()
+    assert usage_usec("usage_usec 45\nuser_usec 30\n") == 45
+}

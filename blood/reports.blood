@@ -1,0 +1,255 @@
+namespace journal
+
+priv const REPORT_MAX_GAP: i64 = 150
+priv const REPORT_WEEK: i64 = 604800
+
+@derive(std.Json)
+priv struct EnergySession {
+    flow: str
+    start: i64
+    end: i64
+    @std.Json(rename: "startPercent")
+    start_percent: Option<f64>
+    @std.Json(rename: "endPercent")
+    end_percent: Option<f64>
+    watts: Option<f64>
+    wh: Option<f64> = .None
+    current: bool = false
+}
+
+priv struct Period {
+    session: EnergySession
+    measured: i64 = 0
+}
+
+@derive(std.Json)
+priv struct Runtime {
+    start: i64
+    end: i64
+    @std.Json(rename: "startPercent")
+    start_percent: Option<f64>
+    @std.Json(rename: "endPercent")
+    end_percent: Option<f64>
+    @std.Json(rename: "screenOn")
+    screen_on: f64 = 0.0
+    @std.Json(rename: "screenOffAwake")
+    screen_off_awake: f64 = 0.0
+    sleep: f64 = 0.0
+    unknown: f64 = 0.0
+    current: bool = false
+}
+
+@derive(std.Json)
+priv struct Report {
+    @std.Json(rename: "todayWh")
+    today_wh: Option<f64> = .None
+    @std.Json(rename: "recentWh")
+    recent_wh: Option<f64> = .None
+    sessions: Vec<EnergySession> = []
+    observed: Option<Estimate> = .None
+    apps: Vec<App> = []
+    @std.Json(rename: "appsRecent")
+    apps_recent: Vec<App> = []
+    categories: Vec<App> = []
+    @std.Json(rename: "categoriesRecent")
+    categories_recent: Vec<App> = []
+    runtime: Vec<Runtime> = []
+}
+
+priv fn report_number(value: Option<f64>) -> std.json.Value {
+    if value is .Some(x) { return std.json.Value.from_f64(x) }
+    .Null
+}
+
+priv fn add_discharge(mut total: Option<f64>, watts: f64, start: i64, end: i64, boundary: i64) {
+    if end > boundary {
+        let elapsed = end - std.num.max(start, boundary)
+        total = .Some((total ?? 0.0) + watts * elapsed.to_f64() / 3600.0)
+    }
+}
+
+// Each reading describes power up to the next reading, unless a gap intervenes.
+priv fn energy_report(rows: [Vec<Cell>], now: i64, midnight: i64) -> Report fails { DbError, std.Malformed } {
+    let periods: Vec<Period> = []
+    let result = Report {}
+    let active = false
+    let previous: i64 = 0
+    for row in rows {
+        let stamp = row[0].int()?
+        let flow = row[1].text()?
+        let watts = row[2].opt_real()?
+        let percent = row[3].opt_real()?
+        if active {
+            let i = periods.len() - 1
+            let elapsed = stamp - previous
+            if elapsed > 0 && elapsed <= REPORT_MAX_GAP {
+                periods[i].session.end = stamp
+                if periods[i].session.watts is .Some(power) {
+                    let wh = (periods[i].session.wh ?? 0.0) + power * elapsed.to_f64() / 3600.0
+                    periods[i].session.wh = .Some(wh)
+                    periods[i].measured += elapsed
+                    if periods[i].session.flow == "discharge" {
+                        add_discharge(mut result.today_wh, power, previous, stamp, midnight)
+                        add_discharge(mut result.recent_wh, power, previous, stamp, now - 900)
+                    }
+                }
+                active = periods[i].session.flow == flow
+            } else {
+                active = false
+            }
+        }
+        if flow == "idle" {
+            active = false
+        } else if !active {
+            periods.push(Period { session: EnergySession {
+                flow: move flow, start: stamp, end: stamp, start_percent: percent, end_percent: percent, watts: watts
+            } })
+            active = true
+        } else {
+            let i = periods.len() - 1
+            if percent.is_some() { periods[i].session.end_percent = percent }
+            periods[i].session.watts = watts
+        }
+        previous = stamp
+    }
+    if active && now >= previous && now - previous <= REPORT_MAX_GAP {
+        let i = periods.len() - 1
+        periods[i].session.current = true
+    }
+
+    // Compute capacity from the entire window before limiting the panel to five entries.
+    let sessions: Vec<Session> = []
+    for p in periods {
+        let s = p.session
+        sessions.push(Session {
+            flow: s.flow.clone(), wh: s.wh, measured: p.measured
+            start_percent: report_number(s.start_percent)
+            end_percent: report_number(s.end_percent)
+        })
+    }
+    result.observed = observed_capacity(sessions)?
+    while result.sessions.len() < 5 {
+        let .Some(p) = periods.try_pop() else { break }
+        let s = move p.session
+        if p.measured > 0 {
+            s.watts = .Some((s.wh ?? 0.0) * 3600.0 / p.measured.to_f64())
+        }
+        result.sessions.push(move s)
+    }
+    result
+}
+
+pub fn read_report(db: Option<Db>, now: i64, midnight: i64) -> str needs { Sql } fails { DbError, std.Malformed } {
+    let .Some(conn) = db else { return std.json.encode(Report {}) }
+    let rows = query(conn, "SELECT time, flow, watts, percent FROM samples WHERE time BETWEEN ? AND ? ORDER BY time LIMIT 20000",
+        [.Int(now - REPORT_WEEK), .Int(now)])?
+    let report = energy_report(rows, now, midnight)?
+    let today = top_apps(conn, midnight, now)?
+    let recent = top_apps(conn, now - 900, now)?
+    report.apps = move today.apps
+    report.categories = move today.categories
+    report.apps_recent = move recent.apps
+    report.categories_recent = move recent.categories
+    if has_table(conn, "battery_activity")? {
+        let activity = query(conn, "SELECT time, boot, on_battery, screen, awake, uptime, percent FROM battery_activity WHERE time BETWEEN ? AND ? ORDER BY time DESC LIMIT 16000",
+            [.Int(now - REPORT_WEEK), .Int(now)])?
+        activity.reverse()
+        report.runtime = runtime_sessions(activity, now)?
+    }
+    std.json.encode(report)
+}
+
+// Return false when a reboot or clock adjustment makes the interval unreliable.
+priv fn add_runtime(mut run: Runtime, last: [Cell], row: [Cell], battery: bool) -> bool fails { DbError } {
+    let stamp = row[0].int()?
+    let elapsed = row[5].real()? - last[5].real()?
+    let awake = row[4].real()? - last[4].real()?
+    if row[1].text()? != last[1].text()? || awake < 0.0 || awake > elapsed + 0.1 ||
+        elapsed <= 0.0 || (elapsed - (stamp - last[0].int()?).to_f64()).abs() > 15.0 {
+        return false
+    }
+    let asleep = if elapsed - awake < 1.0 { 0.0 } else { elapsed - awake }
+    let seconds = std.f64.max(0.0, elapsed - asleep)
+    run.end = stamp
+    let percent = row[6].opt_real()?
+    if percent.is_some() { run.end_percent = percent }
+    if awake > REPORT_MAX_GAP.to_f64() || (asleep > 0.0 && !battery) {
+        run.unknown += elapsed
+    } else {
+        run.sleep += asleep
+        let before = last[3].opt_int()?
+        let after = row[3].opt_int()?
+        if before.is_none() || after.is_none() {
+            run.unknown += seconds
+        } else if before != after {
+            // The display switched state sometime between these observations.
+            run.screen_on += seconds / 2.0
+            run.screen_off_awake += seconds / 2.0
+        } else if (after ?? 0) != 0 {
+            run.screen_on += seconds
+        } else {
+            run.screen_off_awake += seconds
+        }
+    }
+    true
+}
+
+priv fn runtime_sessions(rows: [Vec<Cell>], now: i64) -> Vec<Runtime> fails { DbError } {
+    let runs: Vec<Runtime> = []
+    let active = false
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let battery = row[2].int()? != 0
+        if active {
+            let index = runs.len() - 1
+            active = add_runtime(mut runs[index], rows[i - 1], row, battery)? && battery
+        }
+        if battery && !active {
+            let stamp = row[0].int()?
+            let percent = row[6].opt_real()?
+            runs.push(Runtime { start: stamp, end: stamp, start_percent: percent, end_percent: percent })
+            active = true
+        }
+    }
+    runs.reverse()
+    runs.truncate(3)
+    if active && now >= runs[0].end && now - runs[0].end <= REPORT_MAX_GAP {
+        runs[0].current = true
+    }
+    runs
+}
+
+@derive(std.Json)
+priv struct Timeline {
+    start: i64
+    end: i64
+    gap: i64 = REPORT_MAX_GAP
+    samples: Vec<Vec<std.json.Value>> = []
+}
+
+priv fn chart_value(value: Option<f64>, limit: f64, precision: u64) -> std.json.Value fails { std.Malformed } {
+    let .Some(x) = value else { return .Null }
+    if !x.is_finite() || x < 0.0 || x > limit { return .Null }
+    std.json.Value.from_f64(std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x, precision))?)
+}
+
+pub fn read_timeline(db: Option<Db>, now: i64, hours: i64) -> str needs { Sql } fails { DbError, std.Malformed } {
+    if hours != 3 && hours != 24 { fail std.Malformed { at: 0 } }
+    let start = now - hours * 3600
+    let timeline = Timeline { start: start, end: now }
+    let .Some(conn) = db else { return std.json.encode(timeline) }
+    let profile = if has_profile(conn)? { "profile" } else { "NULL" }
+    let rows = query(conn, "SELECT time, flow, percent, watts, $profile FROM samples WHERE time BETWEEN ? AND ? ORDER BY time DESC LIMIT 2400",
+        [.Int(start), .Int(now)])?
+    for row in rows {
+        let stamp = std.json.Value.from_i64(row[0].int()?)
+        let flow = row[1].text()?
+        let level = chart_value(row[2].opt_real()?, 100.0, 1)?
+        let power: std.json.Value = if flow == "idle" { .Null } else { chart_value(row[3].opt_real()?, 1000.0, 2)? }
+        let name = row[4].opt_text()? ?? ""
+        let mode: std.json.Value = if valid_profile(name) { .Str(move name) } else { .Null }
+        timeline.samples.push([move stamp, .Str(move flow), move level, move power, move mode])
+    }
+    timeline.samples.reverse()
+    std.json.encode(timeline)
+}

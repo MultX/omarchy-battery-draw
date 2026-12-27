@@ -1,0 +1,82 @@
+namespace journal
+
+priv fn journal_dir() -> str needs { std.sys.Env } fails { std.Malformed } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(dir) {
+        return "$dir/mtx.battery-usage"
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail std.Malformed { at: 0 } }
+    "$home/.local/state/mtx.battery-usage"
+}
+
+priv fn journal_json(db: Option<Db>, now: i64, hours: i64) -> str
+        needs { Sql } fails { DbError, std.Malformed } {
+    if hours != 0 { return read_timeline(db, now, hours)? }
+    let midnight = now
+    if db is .Some(conn) {
+        let time = query(conn, "SELECT unixepoch(?, 'unixepoch', 'localtime', 'start of day', 'utc')", [.Int(now)])?
+        midnight = time[0][0].int()?
+    }
+    read_report(db, now, midnight)?
+}
+
+priv fn history(dir: str, now: i64, hours: i64) -> str
+        needs { Sql, std.sys.Fs } fails { DbError, std.sys.IoError, std.Malformed } {
+    let path = "$dir/history.sqlite3"
+    if !std.sys.Fs.exists(path)? { return journal_json(.None, now, hours)? }
+    let db = open_db(path, false)?
+    defer close_db(db)
+    journal_json(.Some(db), now, hours)?
+}
+
+priv fn live_json() -> str needs { Sql, std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let start = std.sys.Clock.now()
+    let .Some(before) = scan_cpu(true) else { fail DbError {} }
+    std.sys.Clock.sleep(std.time.seconds(1))
+    let elapsed = (std.sys.Clock.now() - start).to_f64() / 1000000000.0
+    let .Some(after) = scan_cpu(true) else { fail DbError {} }
+    let db = open_db(":memory:", true)?
+    defer close_db(db)
+    let ranks = live_apps(db, before, after, elapsed)?
+    let apps = std.json.encode(ranks.apps)
+    let categories = std.json.encode(ranks.categories)
+    "{\"sessions\":[],\"apps\":$apps,\"categories\":$categories}"
+}
+
+priv fn run(args: [str]) -> u8
+        needs { Sql, Linux, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+        fails { DbError, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    if args.len() == 2 && args[0] == "record" {
+        record(journal_dir()?, args[1], now)?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "capacity" {
+        let input = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.to_str()?
+        for line in input.lines() {
+            if !line.is_empty() { std.sys.Stdio.write_out("${evaluate(line)?}\n")? }
+        }
+        return 0
+    }
+    let result = if args.len() == 1 && args[0] == "live-apps" {
+        live_json()?
+    } else if args.len() == 1 && args[0] == "report" {
+        history(journal_dir()?, now, 0)?
+    } else if args.len() == 2 && args[0] == "timeline" && (args[1] == "3" || args[1] == "24") {
+        history(journal_dir()?, now, if args[1] == "3" { 3 } else { 24 })?
+    } else {
+        std.sys.Stdio.eprintln("usage: journal record SAMPLE_JSON | report | live-apps | timeline 3|24 | capacity")
+        return 2
+    }
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { Sql, Linux, std.os.Libc, std.sys.Host } {
+        let _ = Linux.umask(63)
+        run(std.os.args()) ?? {
+            std.sys.Stdio.eprintln("Battery Draw: invalid sample or journal unavailable")
+            return 1
+        }
+    }
+}

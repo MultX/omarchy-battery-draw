@@ -1,0 +1,115 @@
+namespace journal
+
+test "power at midnight and mode switches" {
+    let rows: Vec<Vec<Cell>> = [
+        [.Int(90), .Text("discharge"), .Real(12.0), .Int(65)],
+        [.Int(120), .Text("discharge"), .Real(12.0), .Int(64)],
+        [.Int(150), .Text("charge"), .Real(24.0), .Int(64)],
+        [.Int(210), .Text("charge"), .Real(24.0), .Int(65)],
+        [.Int(270), .Text("idle"), .Null, .Int(66)]
+    ]
+    let report = energy_report(rows, 300, 100)?
+    assert ((report.today_wh ?? 0.0) - 12.0 * 50.0 / 3600.0).abs() < 0.000001
+    assert report.sessions.len() == 2
+    assert report.sessions[0].flow == "charge"
+    assert report.sessions[0].wh == .Some(24.0 * 120.0 / 3600.0)
+    assert !report.sessions[0].current
+    assert report.sessions[1].start_percent == .Some(65.0)
+    assert report.sessions[1].end_percent == .Some(64.0)
+    assert report.sessions[1].watts == .Some(12.0)
+}
+
+test "recent power clips a partial interval and ignores gaps" {
+    let rows: Vec<Vec<Cell>> = [
+        [.Int(80), .Text("discharge"), .Real(12.0), .Int(65)],
+        [.Int(140), .Text("charge"), .Real(30.0), .Int(64)],
+        [.Int(200), .Text("discharge"), .Real(12.0), .Int(65)],
+        [.Int(500), .Text("idle"), .Null, .Int(64)]
+    ]
+    let report = energy_report(rows, 1000, 0)?
+    assert report.recent_wh == .Some(12.0 * 40.0 / 3600.0)
+    assert report.today_wh == .Some(12.0 * 60.0 / 3600.0)
+    assert energy_report(rows, 1100, 0)?.recent_wh.is_none()
+}
+
+test "a long gap splits sessions and stale samples cease to be current" {
+    let rows: Vec<Vec<Cell>> = [
+        [.Int(100), .Text("discharge"), .Real(10.0), .Int(80)],
+        [.Int(160), .Text("discharge"), .Real(10.0), .Int(79)],
+        [.Int(600), .Text("discharge"), .Real(8.0), .Int(78)]
+    ]
+    let report = energy_report(rows, 630, 0)?
+    assert report.today_wh == .Some(10.0 / 60.0)
+    assert report.sessions[1].end == 160
+    assert report.sessions[0].start == 600
+    assert report.sessions[0].current
+    assert report.sessions[0].wh.is_none()
+    assert !energy_report(rows, 800, 0)?.sessions[0].current
+}
+
+test "capacity includes old discharges omitted from the last five sessions" {
+    let rows: Vec<Vec<Cell>> = []
+    for minute in 0..61 {
+        rows.push([.Int(minute.to_i64() * 60), .Text("discharge"), .Real(10.0), .Real(100.0 - minute.to_f64() / 3.0)])
+    }
+    for i in 0..5 {
+        rows.push([.Int(3800 + i.to_i64() * 200), .Text("charge"), .Real(10.0), .Null])
+    }
+    let report = energy_report(rows, 4600, 0)?
+    assert report.sessions.len() == 5
+    assert report.sessions[4].flow == "charge"
+    let .Some(estimate) = report.observed else { assert false
+        return }
+    assert estimate.wh == 50.0
+    assert estimate.sessions == 1
+}
+
+test "sleep and screen transitions are counted exactly once" {
+    let rows: Vec<Vec<Cell>> = [
+        [.Int(0), .Text("boot"), .Int(1), .Int(1), .Int(30), .Int(50), .Int(75)],
+        [.Int(60), .Text("boot"), .Int(1), .Int(1), .Int(90), .Int(110), .Int(74)],
+        [.Int(120), .Text("boot"), .Int(1), .Int(0), .Int(150), .Int(170), .Int(73)],
+        [.Int(3120), .Text("boot"), .Int(1), .Int(0), .Int(155), .Int(3170), .Int(70)],
+        [.Int(3180), .Text("boot"), .Int(0), .Int(0), .Int(215), .Int(3230), .Int(69)]
+    ]
+    let runs = runtime_sessions(rows, 3190)?
+    assert runs.len() == 1
+    assert runs[0].screen_on == 90.0
+    assert runs[0].screen_off_awake == 95.0
+    assert runs[0].sleep == 2995.0
+    assert runs[0].unknown == 0.0
+    assert runs[0].end_percent == .Some(69.0)
+    assert !runs[0].current
+}
+
+test "suspend with a power change and unknown screen state" {
+    let rows: Vec<Vec<Cell>> = [
+        [.Int(0), .Text("boot"), .Int(1), .Int(0), .Int(1), .Int(50), .Int(70)],
+        [.Int(960), .Text("boot"), .Int(0), .Int(1), .Int(11), .Int(1010), .Int(68)],
+        [.Int(970), .Text("boot"), .Int(1), .Null, .Int(21), .Int(1020), .Int(69)],
+        [.Int(1030), .Text("boot"), .Int(1), .Int(1), .Int(81), .Int(1080), .Int(68)],
+        [.Int(1090), .Text("other"), .Int(1), .Int(1), .Int(10), .Int(10), .Int(65)]
+    ]
+    let runs = runtime_sessions(rows, 1090)?
+    assert runs.len() == 3
+    assert runs[0].current
+    assert runs[1].unknown == 60.0
+    assert runs[2].unknown == 960.0
+    assert runs[2].sleep == 0.0
+}
+
+test "timeline reads a legacy database without changing its schema" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        execute(db, "CREATE TABLE samples(time INTEGER, flow TEXT, percent REAL, watts REAL)", [])?
+        execute(db, "INSERT INTO samples VALUES(50,'charge',60,19.123),(100,'idle',75,7),(150,'discharge',74.26,6.321)", [])?
+        let t = std.json.decode<Timeline>(read_timeline(.Some(db), 150, 3)?)?
+        assert t.samples.len() == 3
+        assert t.samples[0][3].as_f64() == .Some(19.12)
+        assert t.samples[1][3].is_null()
+        assert t.samples[2][2].as_f64() == .Some(74.3)
+        assert t.samples[2][4].is_null()
+        assert !has_profile(db)?
+    }
+}

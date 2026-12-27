@@ -1,0 +1,54 @@
+namespace journal
+
+priv fn fake_proc(pid: i64, parent: i64, exe: str, born: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/proc/$pid"
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.Fs.symlink(exe, "$path/exe")?
+    std.sys.write_text("$path/stat", "$pid (name ) with spaces) S $parent 0 0 0 0 0 0 0 0 0 30 0 0 0 0 0 0 0 $born")?
+}
+
+priv fn fake_scope(name: str, members: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/groups/gui.slice/$name"
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.write_text("$path/cgroup.procs", members)?
+    std.sys.write_text("$path/cpu.stat", "usage_usec 2000000\n")?
+}
+
+test "cgroups, PID reuse, task privacy and helper attribution" {
+    provide { std.sys.MemFs } {
+        fake_proc(100, 1, "/opt/1Password/1password", 10)?
+        fake_proc(101, 100, "/usr/lib/chromium/chromium", 11)?
+        fake_proc(102, 100, "/usr/lib/chromium/chromium", 9)?
+        fake_proc(103, 1, "/usr/bin/codex", 13)?
+        fake_proc(104, 103, "/usr/bin/node", 14)?
+        fake_proc(105, 1, "/usr/lib/systemd/systemd", 15)?
+        fake_proc(106, 105, "/usr/bin/python3.14", 16)?
+        std.sys.write_text("/proc/106/cmdline", "python\0/usr/bin/opensnitch-ui\0ignored\0")?
+        fake_scope("app-org.chromium.Chromium-123.scope", "101\n102\n")?
+        fake_scope("app-gtk-launch-200.scope", "104\n106\n104\n")?
+        fake_scope("irrelevant.service", "100\n")?
+        let .Some(snap) = scan_tree("/groups", "/proc", "boot", true) else {
+            assert false
+            return
+        }
+        assert snap.scopes.len() == 2
+        assert snap.members.len() == 3
+        for m in snap.members {
+            assert m.usage == 300000
+            match m.pid {
+                101 => { assert m.app == "com.onepassword.OnePassword" }
+                104 => { assert m.app == "codex" }
+                106 => {
+                    assert m.app == "opensnitch-ui"
+                    assert m.task == .Some(TaskInfo { kind: "script", name: "opensnitch-ui", parent: "systemd", scope: "gtk-launch" })
+                }
+                _ => { assert false }
+            }
+        }
+        let .Some(summary) = scan_tree("/groups", "/proc", "boot", false) else {
+            assert false
+            return
+        }
+        for m in summary.members { assert m.task.is_none() }
+    }
+}

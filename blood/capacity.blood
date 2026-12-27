@@ -1,0 +1,80 @@
+namespace journal
+
+// Input is the internal session list from journal.report, before it drops
+// "measured" and keeps just the last five sessions.
+@derive(std.Json)
+pub struct Session {
+    pub flow: str
+    pub wh: Option<f64>
+    pub measured: i64
+    @std.Json(rename: "startPercent")
+    pub start_percent: std.json.Value
+    @std.Json(rename: "endPercent")
+    pub end_percent: std.json.Value
+}
+
+@derive(std.Json, Copy)
+pub struct Estimate {
+    pub wh: f64
+    pub sessions: u64
+}
+
+pub fn observed_capacity(sessions: [Session]) -> Option<Estimate> fails { std.Malformed } {
+    let values: Vec<f64> = []
+    for s in sessions {
+        if s.flow != "discharge" || s.measured < 300 { continue }
+        let .Some(wh) = s.wh else { continue }
+        if wh <= 0.0 { continue }
+        // Reject boolean and string percentages just like the Python type check.
+        let .Some(start) = s.start_percent.as_f64() else { continue }
+        let .Some(end) = s.end_percent.as_f64() else { continue }
+        let delta = (end - start).abs()
+        if delta < 20.0 { continue }
+        values.push(wh * 100.0 / delta)
+    }
+    if values.is_empty() { return .None }
+    values.sort()
+    let n = values.len()
+    let mid = n / 2
+    let median = if n % 2 == 1 { values[mid] } else { (values[mid - 1] + values[mid]) / 2.0 }
+    // Match Python round(median, 2) without first rounding median * 100.
+    let rounded = std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(median, 2))?
+    .Some(Estimate { wh: rounded, sessions: n })
+}
+
+pub fn evaluate(line: str) -> str fails { std.json.Bad, std.Malformed } {
+    let sessions = std.json.decode<Vec<Session>>(line)?
+    std.json.encode(observed_capacity(sessions)?)
+}
+
+
+test "no discharge" {
+    assert evaluate("[]")? == "null"
+}
+
+test "one qualifying discharge" {
+    let line = r#"[{"flow":"discharge","wh":10,"measured":300,"startPercent":100,"endPercent":80}]"#
+    let result = std.json.decode<Estimate>(evaluate(line)?)?
+    assert result.wh == 50.0
+    assert result.sessions == 1
+}
+
+test "median uses both middle values for an even count and excludes short sessions" {
+    let line = """
+    [
+        {"flow":"discharge","wh":12,"measured":300,"startPercent":90,"endPercent":70},
+        {"flow":"discharge","wh":1,"measured":299,"startPercent":90,"endPercent":60},
+        {"flow":"charge","wh":99,"measured":600,"startPercent":20,"endPercent":60},
+        {"flow":"discharge","wh":10,"measured":600,"startPercent":90,"endPercent":65}
+    ]
+    """
+    let result = std.json.decode<Estimate>(evaluate(line)?)?
+    assert result.wh == 50.0
+    assert result.sessions == 2
+}
+
+test "half cents round to even" {
+    let line = r#"[{"flow":"discharge","wh":50.125,"measured":600,"startPercent":100,"endPercent":0}]"#
+    let result = std.json.decode<Estimate>(evaluate(line)?)?
+    assert result.wh == 50.12
+}
