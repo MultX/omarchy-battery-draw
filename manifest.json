@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mtx.battery-usage",
   "name": "Battery Draw",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "author": "MultX",
   "description": "Omarchy Power with live watts and a local battery journal",
   "kinds": ["service", "bar-widget"],

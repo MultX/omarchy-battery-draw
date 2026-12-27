@@ -62,6 +62,7 @@
   "underSecond": "<1 s",
   "minutesSeconds": "%1 min %2 s",
   "noAppSamples": "No app activity recorded on battery today. Keep an app running on battery for about a minute to collect a reading.",
+  "estimatedChildShare": "Exited child processes account for about %1 of this CPU time.",
   "appAttribution": "Bars show shares of tracked CPU time. The battery measures the laptop as a whole.",
   "screenTab": "Screen",
   "runtimeHeading": "Time on battery",

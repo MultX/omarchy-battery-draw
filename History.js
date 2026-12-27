@@ -60,6 +60,8 @@ function parseJournal(raw) {
           && typeof entry.cpuSeconds === "number" && isFinite(entry.cpuSeconds) && entry.cpuSeconds > 0
           && (entry.share === undefined || (typeof entry.share === "number" && entry.share > 0 && entry.share <= 1))
           && (entry.cpuPercent === undefined || (typeof entry.cpuPercent === "number" && isFinite(entry.cpuPercent) && entry.cpuPercent >= 0))
+          && (entry.estimatedChildSeconds === undefined || (typeof entry.estimatedChildSeconds === "number"
+            && entry.estimatedChildSeconds > 0 && entry.estimatedChildSeconds <= entry.cpuSeconds))
           && (entry.pythonTasks === undefined || (Array.isArray(entry.pythonTasks) && entry.pythonTasks.length <= 3
             && entry.pythonTasks.every(validTask)))
           && (entry.morePythonTasks === undefined || (Number.isInteger(entry.morePythonTasks)

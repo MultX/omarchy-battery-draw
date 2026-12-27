@@ -82,6 +82,15 @@ Column {
     switch (id) {
       case "brave-browser": return "Brave"
       case "codex": return "Codex"
+      case "claude": return "Claude CLI"
+      case "opencode": return "OpenCode"
+      case "com.mitchellh.ghostty": return "Ghostty"
+      case "org.wezfurlong.wezterm": return "WezTerm"
+      case "org.gnome.Terminal": return "GNOME Terminal"
+      case "org.gnome.Console": return "GNOME Console"
+      case "org.kde.konsole": return "Konsole"
+      case "tsc": return "TypeScript"
+      case "eslint": return "ESLint"
       case "foot": return "Foot"
       case "opensnitch-ui": return "OpenSnitch UI"
       case "chromium":
@@ -294,6 +303,15 @@ Column {
     TapHandler {
       enabled: row.inspectable
       onTapped: row.inspected()
+    }
+
+    ItemLabel {
+      width: row.width
+      visible: !!row.entry && row.entry.estimatedChildSeconds > 0
+      text: visible ? root.catalog.t("estimatedChildShare").arg(
+        root.percent(100 * row.entry.estimatedChildSeconds / row.entry.cpuSeconds)) : ""
+      font.pixelSize: Commons.Style.font.caption
+      opacity: 0.78
     }
 
     Repeater {

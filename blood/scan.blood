@@ -2,6 +2,7 @@ namespace journal
 
 pub struct Snapshot {
     pub boot: str
+    pub ticks: i64 = 0
     pub scopes: Vec<Scope> = []
     pub members: Vec<Member> = []
 }
@@ -15,6 +16,8 @@ pub struct Scope {
 pub struct Member {
     pub inode: i64
     pub pid: i64
+    pub parent: i64 = 0
+    pub waited: i64 = 0
     pub born: i64
     pub app: str
     pub usage: i64
@@ -70,7 +73,9 @@ priv fn launcher(app: str) -> bool {
 pub fn is_shared(app: str) -> bool {
     launcher(app) || app == "foot" || app == "footclient" || app == "kitty"
         || app == "Alacritty" || app == "alacritty" || app == "com.mitchellh.ghostty"
-        || app == "org.wezfurlong.wezterm"
+        || app == "org.wezfurlong.wezterm" || app == "wezterm-gui" || app == "ghostty"
+        || app == "xterm" || app == "org.gnome.Terminal" || app == "org.kde.konsole"
+        || app == "org.gnome.Console" || app == "konsole" || app == "tmux"
 }
 
 priv fn check_members(app: str) -> bool {
@@ -99,6 +104,10 @@ priv fn canonical_exe(name: str) -> str {
         "claude-desktop" => "com.anthropic.Claude"
         "codex-code-mode-host" => "codex"
         "footclient" => "foot"
+        "ghostty" => "com.mitchellh.ghostty"
+        "wezterm-gui" => "org.wezfurlong.wezterm"
+        "opensnitch_ui" => "opensnitch-ui"
+        "opencode-cli" => "opencode"
         "steamwebhelper" => "steam"
         _ => name.clone()
     }
@@ -112,7 +121,12 @@ priv fn executable_app(name: str) -> str {
 priv fn scope_name(unit: str) -> str {
     if unit.starts_with("app-") && unit.ends_with("@autostart.service") {
         let name = unit[4..unit.len() - 18].clone().replace(r"\x2d", "-")
-        return if valid_app(name) { name } else { "" }
+        // Ignore timestamped backup suffixes in generated autostart unit names.
+        let i = name.find(".desktop.bak.") ?? name.len()
+        if i < name.len() && decimal_digits(name[i + 13..]) {
+            name = name[..i].clone()
+        }
+        return if valid_app(name) { canonical_exe(name) } else { "" }
     }
     if !unit.ends_with(".scope") { return "" }
     let stem = unit[..unit.len() - 6]
@@ -125,9 +139,11 @@ priv fn scope_name(unit: str) -> str {
     let start: u64 = if stem.starts_with("app-Hyprland-") { 13 } else { 4 }
     let end = stem.rfind("-") ?? stem.len()
     let trim = end >= start && end < stem.len() &&
-        (hex_token(stem[end + 1..], 8) || decimal_digits(stem[end + 1..]))
+        (hex_token(stem[end + 1..], 8) || hex_token(stem[end + 1..], 32)
+         || decimal_digits(stem[end + 1..]))
     let stop = if trim { end } else { stem.len() }
     let name = stem[start..stop].clone().replace(r"\x2d", "-")
+    if name.starts_with("flatpak-") { name = name[8..].clone() }
     if valid_app(name) { name } else { "" }
 }
 
@@ -180,6 +196,13 @@ priv struct PythonInfo {
 
 // Keep only safe display labels and a small allowlist of known entrypoints.
 // Never persist an argument, path, command or source string from /proc.
+priv fn python_tool(module: str) -> str {
+    match module {
+        "pytest" | "pip" | "uvicorn" | "mypy" | "black" | "ruff" => module.clone()
+        _ => ""
+    }
+}
+
 priv fn python_info(args: [str]) -> PythonInfo {
     let i: u64 = 1
     while i < args.len() {
@@ -201,7 +224,7 @@ priv fn python_info(args: [str]) -> PythonInfo {
                 let module = if j + 1 < arg.len() { arg[j + 1..].clone() }
                     else if i < args.len() { args[i].clone() } else { "" }
                 if !valid_module(module) { return PythonInfo {} }
-                return PythonInfo { task: .Some(TaskInfo { kind: "module", name: module }) }
+                return PythonInfo { app: python_tool(module), task: .Some(TaskInfo { kind: "module", name: module }) }
             }
             if flag == 'W' || flag == 'X' {
                 if j + 1 == arg.len() { i += 1 }
@@ -220,8 +243,28 @@ priv fn python_info(args: [str]) -> PythonInfo {
     if target == "-" { return PythonInfo { task: .Some(TaskInfo { kind: "stdin", name: "" }) } }
     let name = std.path.file_name(target) ?? ""
     if target.ends_with("/") || !safe_name(name, true) { return PythonInfo {} }
-    let app = if target == "/usr/bin/opensnitch-ui" { "opensnitch-ui" } else { "" }
+    let app = if target == "/usr/bin/opensnitch-ui" { "opensnitch-ui" }
+        else if target.starts_with("/usr/bin/") || target.starts_with("/usr/local/bin/") { python_tool(name) }
+        else { "" }
     PythonInfo { app, task: .Some(TaskInfo { kind: "script", name }) }
+}
+
+// Accept only known launcher paths. A project-local script or an option
+// containing a path must never become a permanent application identifier.
+priv fn node_tool(args: [str]) -> str {
+    if args.len() < 2 || !args[1].starts_with("/") { return "" }
+    let entry = args[1]
+    if entry.ends_with("/node_modules/@anthropic-ai/claude-code/cli.js") { return "claude" }
+    if entry.ends_with("/node_modules/@openai/codex/bin/codex.js") { return "codex" }
+    if entry.ends_with("/node_modules/opencode-ai/bin/opencode") { return "opencode" }
+    if entry.ends_with("/node_modules/npm/bin/npm-cli.js") || entry == "/usr/bin/npm" { return "npm" }
+    if entry.ends_with("/node_modules/npm/bin/npx-cli.js") || entry == "/usr/bin/npx" { return "npx" }
+    if entry.ends_with("/node_modules/pnpm/bin/pnpm.cjs") { return "pnpm" }
+    if entry.ends_with("/node_modules/yarn/bin/yarn.js") { return "yarn" }
+    if entry.ends_with("/node_modules/typescript/bin/tsc") { return "tsc" }
+    if entry.ends_with("/node_modules/eslint/bin/eslint.js") { return "eslint" }
+    if entry.ends_with("/node_modules/vite/bin/vite.js") { return "vite" }
+    ""
 }
 
 priv fn browser_owner(dir: str, name: str) -> str {
@@ -267,6 +310,7 @@ priv struct ProcessStat {
     parent: i64
     born: i64
     usage: i64
+    waited: i64
     comm: str
 }
 
@@ -284,9 +328,13 @@ priv fn parse_stat(text: str) -> Option<ProcessStat> {
     let born = std.num.parse_i64(fields[19]) ?? -1
     let user = std.num.parse_i64(fields[11]) ?? -1
     let system = std.num.parse_i64(fields[12]) ?? -1
-    if parent < 0 || born < 0 || user < 0 || system < 0 ||
+    let child_user = std.num.parse_i64(fields[13]) ?? -1
+    let child_system = std.num.parse_i64(fields[14]) ?? -1
+    if child_user < 0 || child_system < 0 || child_user > std.i64.MAX / USEC_PER_TICK - child_system ||
+        parent < 0 || born < 0 || user < 0 || system < 0 ||
         user > std.i64.MAX / USEC_PER_TICK - system { return .None }
-    .Some(ProcessStat { parent, born, usage: (user + system) * USEC_PER_TICK, comm: text[start + 2..end].clone() })
+    .Some(ProcessStat { parent, born, usage: (user + system) * USEC_PER_TICK,
+                        waited: (child_user + child_system) * USEC_PER_TICK, comm: text[start + 2..end].clone() })
 }
 
 priv struct ProcInfo {
@@ -306,6 +354,7 @@ priv fn read_process(path: str) -> Option<ProcInfo> needs { std.sys.Fs } {
     if name.is_empty() { return .None }
     let dir = std.path.parent(exe) ?? ""
     let owned = exe_owner(dir, name)
+    if name == "node" && owned.is_empty() { owned = node_tool(proc_args(path, 4096) ?? []) }
     let py = if is_python(name) { python_info(proc_args(path, 4096) ?? []) } else { PythonInfo {} }
     let browser = browser_owner(dir, name)
     .Some(ProcInfo { stat, name: name.lower(), owned, browser, py })
@@ -364,20 +413,45 @@ priv fn ProbeCache.parent_name(mut c: ProbeCache, stat: ProcessStat) -> str need
     ""
 }
 
+// A delegated scope can contain subgroups. Its cpu.stat already includes
+// them, so collect only their member PIDs and keep the outer inode and budget.
+priv fn scope_pids(path: str) -> Vec<i64> needs { std.sys.Fs } {
+    let stack: Vec<str> = [path.clone()]
+    let seen: Set<i64> = Set.new()
+    let pids: Vec<i64> = []
+    let remaining: u64 = 32
+    while stack.try_pop() is .Some(group) {
+        let text = std.sys.Fs.read_text("$group/cgroup.procs") ?? ""
+        for line in text.lines() {
+            let pid = std.num.parse_i64(line) ?? -1
+            // cgroup.procs can repeat a PID while a process migrates.
+            if pid < 1 || pid >= 2147483648 || !seen.insert(pid) { continue }
+            pids.push(pid)
+            if pids.len() == 128 { return pids }
+        }
+        if remaining == 0 { continue }
+        let summary = std.sys.Fs.read_text("$group/cgroup.stat") ?? ""
+        if summary.starts_with("nr_descendants 0\n") { continue }
+        let entries = std.sys.Fs.list(group) ?? []
+        for entry in entries {
+            if !(entry.kind is .Dir) { continue }
+            stack.push("$group/${entry.name}")
+            remaining -= 1
+            if remaining == 0 { break }
+        }
+    }
+    pids
+}
+
 priv fn scan_members(mut probes: ProbeCache, mut out: Vec<Member>, path: str, scope: Scope, details: bool) needs { std.sys.Fs } {
     probes.probes = 0
     let shared = is_shared(scope.app)
-    let text = std.sys.Fs.read_text("$path/cgroup.procs") ?? ""
-    let pids = text.lines()
-    // cgroup.procs may repeat a PID while processes migrate between groups.
-    let seen: Set<i64> = Set.new()
-    for i in 0..std.num.min(pids.len(), 128) {
-        let pid = std.num.parse_i64(pids[i]) ?? -1
-        if !seen.insert(pid) { continue }
+    for pid in scope_pids(path) {
         let .Some(p) = probes.process(pid) else { continue }
         let app = probes.owner(p, shared)
         if app.is_empty() { continue }
-        let member = Member { inode: scope.inode, pid, born: p.stat.born, app, usage: p.stat.usage }
+        let member = Member { inode: scope.inode, pid, born: p.stat.born, app, usage: p.stat.usage,
+                              parent: p.stat.parent, waited: p.stat.waited }
         if p.py.task is .Some(task) && details {
             member.task = .Some(TaskInfo {
                 kind: task.kind.clone()
@@ -398,6 +472,18 @@ priv fn usage_usec(text: str) -> i64 {
         }
     }
     -1
+}
+
+// /proc/uptime has two decimal places and includes suspend, just like
+// process starttime in /proc/PID/stat. Keep the comparison in USER_HZ ticks.
+priv fn boot_ticks(text: str) -> i64 {
+    let fields = text.split_whitespace()
+    if fields.is_empty() { return 0 }
+    let parts = fields[0].split(".")
+    if parts.len() != 2 || parts[1].len() != 2 || !decimal_digits(parts[1]) { return 0 }
+    let seconds = std.num.parse_i64(parts[0]) ?? -1
+    if seconds < 0 || seconds > (std.i64.MAX - 99) / 100 { return 0 }
+    seconds * 100 + (std.num.parse_i64(parts[1]) ?? 0)
 }
 
 priv fn scan_tree(root: str, proc_root: str, boot: str, details: bool) -> Option<Snapshot> needs { std.sys.Fs } {
@@ -434,6 +520,8 @@ priv fn scan_tree(root: str, proc_root: str, boot: str, details: bool) -> Option
         }
         if budget == 0 { break }
     }
+    // Only tasks born strictly after the previous scan finished are new.
+    snap.ticks = boot_ticks(std.sys.Fs.read_text("$proc_root/uptime") ?? "")
     .Some(snap)
 }
 

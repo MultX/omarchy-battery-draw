@@ -1,0 +1,166 @@
+namespace journal
+
+priv fn example_scope(ticks: i64, usec: i64, members: [Member]) -> Snapshot {
+    let snap = Snapshot {
+        boot: "test"
+        ticks
+        scopes: [Scope { inode: 1, app: "foot", usage: usec }]
+    }
+    for member in members { snap.members.push(member.clone()) }
+    snap
+}
+
+test "new processes are bounded by boot ticks and cannot import CPU from an older scope" {
+    let a = example_scope(1000, 1000000, [])
+    let b = example_scope(1100, 1600000, [
+        Member { inode: 1, pid: 20, born: 1010, app: "git", usage: 400000 },
+        Member { inode: 1, pid: 21, born: 500, app: "other", usage: 5000000 },
+        Member { inode: 1, pid: 22, born: 1000, app: "edge", usage: 120000 },
+        Member { inode: 1, pid: 23, born: 1234, app: "future", usage: 100000 }
+    ])
+    let totals = cpu_deltas(1, 2, a, b)
+    assert totals.len() == 2
+    assert totals.get("git")?.usec == 400000
+    assert totals.get(UNKNOWN_CPU)?.usec == 200000
+    assert cpu_deltas(1, 152, a, b).is_empty()
+    a.ticks = 0
+    assert cpu_deltas(1, 2, a, b).get(UNKNOWN_CPU)?.usec == 600000
+    a.boot = "other"
+    assert cpu_deltas(1, 2, a, b).is_empty()
+}
+
+test "reaped work is attributed to the waiting process and old descendant CPU is excluded" {
+    let a = example_scope(1000, 2500000, [
+        Member { inode: 1, pid: 20, born: 400, app: "editor", usage: 200000, waited: 100000 },
+        Member { inode: 1, pid: 21, born: 410, parent: 20, app: "sh", usage: 300000, waited: 200000 },
+        Member { inode: 1, pid: 22, born: 415, parent: 21, app: "make", usage: 700000 }
+    ])
+    let b = example_scope(1100, 3300000, [
+        Member { inode: 1, pid: 20, born: 400, app: "editor", usage: 300000, waited: 1800000 }
+    ])
+    let totals = cpu_deltas(1, 2, a, b)
+    // 1.7 s waited, minus 1.2 s that predate this interval and plus 0.1 s self.
+    assert totals.get("editor")?.usec == 600000
+    assert totals.get("editor")?.children == 500000
+    assert totals.get(UNKNOWN_CPU)?.usec == 200000
+}
+
+test "wait deltas cannot steal measured CPU or overflow a shared scope" {
+    let a = example_scope(1000, 100000, [
+        Member { inode: 1, pid: 11, born: 200, app: "build", usage: 200000 },
+        Member { inode: 1, pid: 12, born: 400, app: "editor", usage: 400000 }
+    ])
+    let b = example_scope(1100, 800000, [
+        Member { inode: 1, pid: 11, born: 200, app: "build", usage: 300000, waited: 600000 },
+        Member { inode: 1, pid: 12, born: 400, app: "editor", usage: 600000, waited: 200000 },
+        Member { inode: 1, pid: 13, born: 1050, app: "git", usage: 200000 }
+    ])
+    let totals = cpu_deltas(1, 2, a, b)
+    assert totals.len() == 3
+    assert totals.get("build")?.usec == 250000
+    assert totals.get("build")?.children == 150000
+    assert totals.get("editor")?.usec == 250000
+    assert totals.get("editor")?.children == 50000
+    assert totals.get("git")?.usec == 200000
+}
+
+test "short lived child CPU remains visible and marked in live, history and subwindows" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        let a = example_scope(1000, 100000, [
+            Member { inode: 1, pid: 11, born: 200, app: "editor", usage: 100000, waited: 200000 }
+        ])
+        let b = example_scope(1100, 1000000, [
+            Member { inode: 1, pid: 11, born: 200, app: "editor", usage: 200000, waited: 1000000 }
+        ])
+        let result = live_apps(db, a, b, 1.0)?
+        assert result.apps.len() == 1
+        assert result.apps[0].app == "editor"
+        assert result.apps[0].percent == .Some(90.0)
+        assert result.apps[0].children == .Some(0.8)
+        assert std.json.encode(result.apps).contains("estimatedChildSeconds")
+        save_app_cpu(db, 3, .None)?
+        assert query(db, "SELECT * FROM app_cpu_lineage", [])?.is_empty()
+        assert query(db, "SELECT * FROM app_cpu_clock", [])?.is_empty()
+        save_app_cpu(db, 60, .Some(a))?
+        save_app_cpu(db, 120, .Some(b))?
+        let recent = top_apps(db, 90, 120)?
+        assert recent.apps[0].seconds == 0.45
+        assert recent.apps[0].children == .Some(0.4)
+        save_app_cpu(db, 31 * 86400, .None)?
+        assert query(db, "SELECT * FROM app_cpu_children", [])?.is_empty()
+    }
+}
+
+test "legacy samples work in read-only reports and first migration ignores old wait counters" {
+    provide { Sql } {
+        let db = open_db(":memory:", true)?
+        defer close_db(db)
+        execute(db, "CREATE TABLE app_cpu_samples(time INTEGER, start INTEGER, app TEXT, usec INTEGER)", [])?
+        execute(db, "INSERT INTO app_cpu_samples VALUES(60, 0, 'opencode-cli', 500000)", [])?
+        let old = top_apps(db, 0, 60)?
+        assert old.apps.len() == 1
+        assert old.apps[0].app == "opencode"
+        assert old.apps[0].children.is_none()
+        prepare_cpu(db)?
+        execute(db, "INSERT INTO app_cpu_baseline VALUES(1, 'foot', 'test', 60, 200000)", [])?
+        execute(db, "INSERT INTO app_cpu_members VALUES(1, 7, 99, 'bash', 'test', 60, 100000)", [])?
+        let snap = example_scope(1000, 1000000, [
+            Member { inode: 1, pid: 7, born: 99, app: "bash", usage: 200000, waited: 20000000 }
+        ])
+        save_app_cpu(db, 120, .Some(snap))?
+        let recent = top_apps(db, 60, 120)?
+        assert recent.apps.len() == 2
+        assert recent.apps[0].seconds == 0.1
+        assert recent.apps[0].children.is_none()
+        assert recent.apps[1].app == UNKNOWN_CPU && recent.apps[1].seconds == 0.7
+    }
+}
+
+test "only allowlisted runtime entrypoints become persistent names" {
+    assert node_tool(["node", "/opt/tools/node_modules/typescript/bin/tsc", "ignored"]) == "tsc"
+    assert node_tool(["node", "/test/example.js", "ignored"]).is_empty()
+    assert node_tool(["node", "-e", "/opt/tools/node_modules/typescript/bin/tsc"]).is_empty()
+    assert python_info(["python", "-m", "pytest", "ignored"]).app == "pytest"
+    assert python_info(["python", "-m", "example.project"]).app.is_empty()
+    assert python_info(["python", "/test/demo.py"]).app.is_empty()
+    assert scope_name("app-editor.desktop.bak.123@autostart.service") == "editor"
+    assert scope_name("app-flatpak-org.example.Editor-123.scope") == "org.example.Editor"
+    assert is_shared("org.kde.konsole")
+    assert app_category("tsc") == "development"
+    assert boot_ticks("10.01 8.02") == 1001
+    assert boot_ticks("missing") == 0
+    let .Some(proc) = parse_stat("7 (sample) S 4 0 0 0 0 0 0 0 0 0 1 2 3 4 0 0 0 0 5") else {
+        assert false
+        return
+    }
+    assert proc.usage == 30000 && proc.waited == 70000
+}
+
+test "nested groups reuse the enclosing scope, deduplicate PIDs and never save script names" {
+    provide { std.sys.MemFs } {
+        fake_scope("app-ghostty-123.scope", "")?
+        let root = "/groups/gui.slice/app-ghostty-123.scope"
+        std.sys.Fs.make_dir_all("$root/child/grandchild")?
+        std.sys.write_text("$root/child/cgroup.procs", "5\n")?
+        std.sys.write_text("$root/child/grandchild/cgroup.procs", "5\n6\n")?
+        fake_proc(5, 1, "/usr/bin/node", 50)?
+        fake_proc(6, 5, "/usr/bin/python3", 70)?
+        std.sys.write_text("/proc/5/cmdline", "node\0/test/node_modules/typescript/bin/tsc\0ignored\0")?
+        std.sys.write_text("/proc/6/cmdline", "python3\0/test/example.py\0omitted\0")?
+        std.sys.write_text("/proc/uptime", "10.50 2.50\n")?
+        let .Some(snap) = scan_tree("/groups", "/proc", "boot", false) else {
+            assert false
+            return
+        }
+        assert snap.ticks == 1050
+        assert snap.scopes.len() == 1
+        assert snap.members.len() == 2
+        for m in snap.members {
+            assert m.inode == snap.scopes[0].inode
+            assert m.task.is_none()
+            assert (m.pid == 5 && m.app == "tsc") || (m.pid == 6 && m.app == "python3")
+        }
+    }
+}

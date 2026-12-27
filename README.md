@@ -8,7 +8,7 @@ Right-click the bar button to toggle a small charge percentage next to the batte
 When the system estimates remaining time on battery, it appears above the percentage as `H:MM`.
 Live battery draw in watts appears next to the percentage during discharge, when UPower reports a rate.
 
-**Version 1.11** uses a native Blood journal. [Build it before enabling the plugin](#build-and-install).
+**Version 1.12** uses a native Blood journal. [Build it before enabling the plugin](#build-and-install).
 
 - Battery capacity, health, cycle count, remaining time, and power-profile controls.
 - An observed capacity next to battery health: the median from recent discharge
@@ -25,10 +25,17 @@ Live battery draw in watts appears next to the percentage during discharge, when
 - **Last 15 minutes / Today** ranks accumulated CPU time during discharge and
   shows recorded battery energy for the whole laptop. **Now** shows the current
   laptop draw while discharging. Both rankings identify programs inside shared
-  launcher and terminal scopes by their executables when possible. Older group
-  totals and CPU time without an identified owner appear below the app list.
-  Short-lived processes can be missed. Per-app GPU activity and battery energy
-  are unavailable.
+  launcher and terminal scopes by their executables and known tool entry points.
+  Nested cgroups contribute their member PIDs under the parent scope.
+  Each group contributes its CPU time once. The journal tracks CPU deltas for
+  surviving processes and counts newly observed processes only when they
+  started after the last scan. For children that exit between scans, the panel
+  shows the estimated portion of a waiting parent's time separately. This
+  estimate uses Linux child CPU counters, deducts CPU already counted for
+  disappearing descendants and is capped by the remaining group time.
+  The original executable of a vanished child may be unknown. Missed tasks,
+  rounding and older group totals can still leave unassigned CPU below the list.
+  Per-app GPU activity and battery energy are unavailable.
 - **Now** can show the script or module name and the current parent process for
   active Python tasks in shared launch scopes. For inline code it shows only the
   execution mode. Paths, script arguments, code and parent details stay out of
@@ -96,6 +103,9 @@ and on power-state or profile changes. Data is kept in
 to 30 days of recording. This includes battery readings, display state, and
 app identifiers and CPU times. To compute CPU deltas, the journal also
 keeps the boot ID, cgroup inode numbers, process IDs and start times locally.
+Only the current baseline needs parent IDs, boot ticks and cumulative
+wait counters. The historical rows retain the estimated child CPU time
+per app.
 The scanner reads Linux procfs for process attribution. Window titles,
 executable paths and raw command lines are never written to the journal.
 Disabling the widget leaves the local database in place.

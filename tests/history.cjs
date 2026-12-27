@@ -54,6 +54,9 @@ const rankReport = rows => parseJournal(JSON.stringify({ sessions: [], apps: row
 assert.equal(rankReport(Array(128).fill(live)).apps.length, 128);
 assert.equal(rankReport(Array(129).fill(live)), null);
 assert.equal(rankReport([live]).categories.length, 0);
+assert.equal(rankReport([{...live, estimatedChildSeconds: 0.1}]).apps[0].estimatedChildSeconds, 0.1);
+for (const invalid of [0, -1, 0.3, "0.1", null])
+  assert.equal(rankReport([{...live, estimatedChildSeconds: invalid}]), null);
 assert.equal(parseJournal('{"sessions":[],"categories":[{"app":"browsers","cpuSeconds":0.1}]}').categories[0].app, 'browsers');
 assert.equal(parseJournal('{"sessions":[],"categories":[{"app":"not-a-category","cpuSeconds":0.1}]}'), null);
 const pythonTask = { kind: 'script', name: '_worker.py', parent: 'bash', scope: 'gtk-launch' };
